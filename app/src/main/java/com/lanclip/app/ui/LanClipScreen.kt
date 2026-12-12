@@ -1,0 +1,1138 @@
+package com.lanclip.app.ui
+
+import android.util.Size
+import android.view.GestureDetector
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
+import androidx.activity.compose.BackHandler
+import androidx.camera.core.Camera
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.ImageCapture
+import androidx.camera.core.Preview
+import androidx.camera.core.SurfaceOrientedMeteringPointFactory
+import androidx.camera.core.ZoomState
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.FlashOff
+import androidx.compose.material.icons.rounded.FlashOn
+import androidx.compose.material.icons.rounded.LinkOff
+import androidx.compose.material.icons.rounded.PhotoCamera
+import androidx.compose.material.icons.rounded.QrCodeScanner
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Observer
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.lanclip.app.camera.CameraXImagePayloadProvider
+import com.lanclip.app.camera.ImagePayloadProvider
+import com.lanclip.app.qr.QrPairingAnalyzer
+import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+@Composable
+fun LanClipScreen(
+    uiState: LanClipUiState,
+    hasCameraPermission: Boolean,
+    permissionDenied: Boolean,
+    onOpenCamera: () -> Unit,
+    onOpenQrScan: () -> Unit,
+    onCloseCamera: () -> Unit,
+    onCameraInteraction: () -> Unit,
+    onToggleFlash: () -> Unit,
+    onCapture: (ImagePayloadProvider?) -> Unit,
+    onQrDecoded: (com.lanclip.app.crypto.PairingQrData) -> Unit,
+    onQrInvalid: (String) -> Unit,
+    onRefreshStatus: () -> Unit,
+    onUnpair: () -> Unit,
+) {
+    val haptics = LocalHapticFeedback.current
+
+    LaunchedEffect(uiState.pairedSuccessTick, uiState.captureSuccessTick) {
+        if (uiState.pairedSuccessTick > 0L || uiState.captureSuccessTick > 0L) {
+            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+        }
+    }
+
+    if (uiState.cameraMode == CameraMode.OFF || !hasCameraPermission) {
+        StandbyHomeContent(
+            uiState = uiState,
+            hasCameraPermission = hasCameraPermission,
+            permissionDenied = permissionDenied,
+            onOpenCamera = onOpenCamera,
+            onOpenQrScan = onOpenQrScan,
+            onRefreshStatus = onRefreshStatus,
+            onUnpair = onUnpair,
+        )
+    } else {
+        ActiveCameraContent(
+            uiState = uiState,
+            onOpenQrScan = onOpenQrScan,
+            onOpenCamera = onOpenCamera,
+            onCloseCamera = onCloseCamera,
+            onCameraInteraction = onCameraInteraction,
+            onToggleFlash = onToggleFlash,
+            onCapture = onCapture,
+            onQrDecoded = onQrDecoded,
+            onQrInvalid = onQrInvalid,
+            onUnpair = onUnpair,
+        )
+    }
+}
+
+@Composable
+private fun StandbyHomeContent(
+    uiState: LanClipUiState,
+    hasCameraPermission: Boolean,
+    permissionDenied: Boolean,
+    onOpenCamera: () -> Unit,
+    onOpenQrScan: () -> Unit,
+    onRefreshStatus: () -> Unit,
+    onUnpair: () -> Unit,
+) {
+    val status = uiState.status
+    val isConnected = status is ConnectionStatus.Connected
+    val canRetry = status is ConnectionStatus.Unreachable || status is ConnectionStatus.SessionExpired
+    val showUnpair = status !is ConnectionStatus.Unpaired && status !is ConnectionStatus.Checking
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xFF090D16))
+            .safeDrawingPadding()
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.SpaceBetween,
+    ) {
+        // Top bar: Connection status pill + refresh/unpair
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            StatusPill(
+                status = status,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+
+            Spacer(modifier = Modifier.width(8.dp))
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (status !is ConnectionStatus.Unpaired && status !is ConnectionStatus.Pairing) {
+                    FilledTonalIconButton(
+                        onClick = onRefreshStatus,
+                        enabled = !uiState.isRefreshing,
+                        colors = IconButtonDefaults.filledTonalIconButtonColors(
+                            containerColor = Color(0xFF1E293B),
+                            contentColor = Color.White,
+                        ),
+                    ) {
+                        if (uiState.isRefreshing) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = Color(0xFF2DD4BF),
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = "Refresh connection",
+                            )
+                        }
+                    }
+                }
+
+                if (showUnpair) {
+                    FilledTonalIconButton(
+                        onClick = onUnpair,
+                        colors = IconButtonDefaults.filledTonalIconButtonColors(
+                            containerColor = Color(0xFF1E293B),
+                            contentColor = Color(0xFFF87171),
+                        ),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.LinkOff,
+                            contentDescription = "Unpair and wipe keys",
+                        )
+                    }
+                }
+            }
+        }
+
+        // Center standby status card
+        Surface(
+            color = Color(0xFF111827),
+            shape = RoundedCornerShape(28.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .border(1.dp, Color(0xFF1E293B), RoundedCornerShape(28.dp)),
+        ) {
+            Column(
+                modifier = Modifier.padding(horizontal = 24.dp, vertical = 28.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                val (badgeBg, badgeTint, icon) = when (status) {
+                    is ConnectionStatus.Connected -> Triple(
+                        Color(0xFF134E4A),
+                        Color(0xFF2DD4BF),
+                        Icons.Rounded.PhotoCamera,
+                    )
+                    is ConnectionStatus.Unreachable,
+                    is ConnectionStatus.SessionExpired -> Triple(
+                        Color(0xFF451A03),
+                        Color(0xFFFBBF24),
+                        Icons.Rounded.WarningAmber,
+                    )
+                    else -> Triple(
+                        Color(0xFF0C4A6E),
+                        Color(0xFF38BDF8),
+                        Icons.Rounded.QrCodeScanner,
+                    )
+                }
+
+                Box(
+                    modifier = Modifier
+                        .size(72.dp)
+                        .clip(CircleShape)
+                        .background(badgeBg),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (status is ConnectionStatus.Checking || status is ConnectionStatus.Pairing) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(32.dp),
+                            color = badgeTint,
+                            strokeWidth = 3.dp,
+                        )
+                    } else {
+                        Icon(
+                            imageVector = icon,
+                            contentDescription = null,
+                            tint = badgeTint,
+                            modifier = Modifier.size(34.dp),
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(18.dp))
+
+                val headline = when (status) {
+                    is ConnectionStatus.Connected -> "Ready to Snap"
+                    is ConnectionStatus.SessionExpired -> "Session Expired"
+                    is ConnectionStatus.Unreachable -> if (status.reason == "DISABLED") {
+                        "Host Disabled on PC"
+                    } else {
+                        "PC Unreachable"
+                    }
+                    is ConnectionStatus.Pairing -> "Pairing with ${status.host}..."
+                    ConnectionStatus.Checking -> "Checking Connection..."
+                    ConnectionStatus.Unpaired -> "Pair with Windows PC"
+                }
+
+                Text(
+                    text = headline,
+                    style = MaterialTheme.typography.headlineSmall,
+                    color = Color.White,
+                    fontWeight = FontWeight.SemiBold,
+                    textAlign = TextAlign.Center,
+                )
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                val subtitle = when (status) {
+                    is ConnectionStatus.Connected -> {
+                        val modeLabel = if (status.hostMode == "auto_paste") {
+                            "Copy & Auto-Paste"
+                        } else {
+                            "Copy Only"
+                        }
+                        val sizeLabel = uiState.maxImageKb?.let { "$it KB" } ?: "Original"
+                        "PC mode: $modeLabel • Max size: $sizeLabel\nCamera is off to save battery."
+                    }
+                    is ConnectionStatus.SessionExpired -> {
+                        "Unpaired on ${status.host} or session invalidated. Scan QR to re-pair."
+                    }
+                    is ConnectionStatus.Unreachable -> if (status.reason == "DISABLED") {
+                        "Select Copy Only or Copy & Auto-Paste from the Windows tray menu, then retry."
+                    } else {
+                        "Could not reach ${status.host} (${status.reason}). Check private Wi-Fi or re-scan QR."
+                    }
+                    is ConnectionStatus.Pairing -> {
+                        "Verifying post-quantum keys over local Wi-Fi..."
+                    }
+                    ConnectionStatus.Checking -> {
+                        "Pinging paired PC over private Wi-Fi..."
+                    }
+                    ConnectionStatus.Unpaired -> {
+                        "Click Show Pairing QR in the LanClip Windows tray menu, then tap Scan Pairing QR."
+                    }
+                }
+
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = Color(0xFF94A3B8),
+                    textAlign = TextAlign.Center,
+                )
+
+                if (uiState.lastCaptureSummary != null) {
+                    Spacer(modifier = Modifier.height(16.dp))
+                    Surface(
+                        color = Color(0xFF0F2922),
+                        shape = RoundedCornerShape(16.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.CheckCircle,
+                                contentDescription = null,
+                                tint = Color(0xFF22C55E),
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = uiState.lastCaptureSummary,
+                                color = Color(0xFFD1FAE5),
+                                style = MaterialTheme.typography.labelLarge,
+                            )
+                        }
+                    }
+                }
+
+                if (permissionDenied && !hasCameraPermission) {
+                    Spacer(modifier = Modifier.height(14.dp))
+                    Surface(
+                        color = Color(0xFF451A03),
+                        shape = RoundedCornerShape(14.dp),
+                    ) {
+                        Text(
+                            text = "Camera permission is required to scan QR codes and snap photos.",
+                            color = Color(0xFFFDE68A),
+                            style = MaterialTheme.typography.bodySmall,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        )
+                    }
+                }
+            }
+        }
+
+        // Bottom thumb-zone dock
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            FeedbackBanner(message = uiState.feedbackMessage)
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            if (isConnected) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Button(
+                        onClick = onOpenCamera,
+                        shape = RoundedCornerShape(28.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = Color(0xFF14B8A6),
+                            contentColor = Color(0xFF042F2E),
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(58.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.PhotoCamera,
+                            contentDescription = null,
+                            modifier = Modifier.size(22.dp),
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Text(
+                            text = "Open Camera",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+
+                    FilledTonalButton(
+                        onClick = onOpenQrScan,
+                        shape = RoundedCornerShape(28.dp),
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = Color(0xFF1E293B),
+                            contentColor = Color.White,
+                        ),
+                        modifier = Modifier.height(58.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.QrCodeScanner,
+                            contentDescription = "Scan pairing QR",
+                            modifier = Modifier.size(22.dp),
+                        )
+                    }
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Button(
+                        onClick = onOpenQrScan,
+                        enabled = status !is ConnectionStatus.Pairing,
+                        shape = RoundedCornerShape(28.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = Color(0xFF14B8A6),
+                            contentColor = Color(0xFF042F2E),
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(58.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.QrCodeScanner,
+                            contentDescription = null,
+                            modifier = Modifier.size(22.dp),
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Text(
+                            text = if (status is ConnectionStatus.SessionExpired) {
+                                "Scan QR to Re-pair"
+                            } else {
+                                "Scan Pairing QR"
+                            },
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+
+                    if (canRetry) {
+                        FilledTonalButton(
+                            onClick = onRefreshStatus,
+                            enabled = !uiState.isRefreshing,
+                            shape = RoundedCornerShape(28.dp),
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = Color(0xFF1E293B),
+                                contentColor = Color.White,
+                            ),
+                            modifier = Modifier.height(58.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = "Retry connection",
+                                modifier = Modifier.size(22.dp),
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+        }
+    }
+}
+
+@Composable
+private fun ActiveCameraContent(
+    uiState: LanClipUiState,
+    onOpenQrScan: () -> Unit,
+    onOpenCamera: () -> Unit,
+    onCloseCamera: () -> Unit,
+    onCameraInteraction: () -> Unit,
+    onToggleFlash: () -> Unit,
+    onCapture: (ImagePayloadProvider?) -> Unit,
+    onQrDecoded: (com.lanclip.app.crypto.PairingQrData) -> Unit,
+    onQrInvalid: (String) -> Unit,
+    onUnpair: () -> Unit,
+) {
+    BackHandler(enabled = true) {
+        onCloseCamera()
+    }
+
+    val isScanningQr = uiState.cameraMode == CameraMode.QR_SCAN
+    val shutterFlashAlpha = remember { Animatable(0f) }
+    LaunchedEffect(uiState.shutterFlashTick) {
+        if (uiState.shutterFlashTick > 0L) {
+            shutterFlashAlpha.snapTo(0.65f)
+            shutterFlashAlpha.animateTo(0f, animationSpec = tween(durationMillis = 180))
+        }
+    }
+
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val captureExecutor = remember { Executors.newSingleThreadExecutor() }
+    val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
+    val previewView = remember {
+        PreviewView(context).apply {
+            scaleType = PreviewView.ScaleType.FILL_CENTER
+            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+        }
+    }
+    var cameraProvider by remember { mutableStateOf<ProcessCameraProvider?>(null) }
+    var camera by remember { mutableStateOf<Camera?>(null) }
+    var imageCapture by remember { mutableStateOf<ImageCapture?>(null) }
+    var payloadProvider by remember { mutableStateOf<ImagePayloadProvider?>(null) }
+    var focusTapPoint by remember { mutableStateOf<Offset?>(null) }
+    var zoomRatio by remember { mutableFloatStateOf(1.0f) }
+    val currentOnCameraInteraction by rememberUpdatedState(onCameraInteraction)
+    val canResetZoom = abs(zoomRatio - 1.0f) >= 0.05f
+
+    val isDisposed = remember { AtomicBoolean(false) }
+    val latestCameraMode by rememberUpdatedState(uiState.cameraMode)
+
+    val qrAnalyzer = remember {
+        QrPairingAnalyzer(onQrDecoded = onQrDecoded, onQrInvalid = onQrInvalid)
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            isDisposed.set(true)
+            cameraProvider?.unbindAll()
+            cameraProvider = null
+            camera = null
+            imageCapture = null
+            payloadProvider = null
+            qrAnalyzer.close()
+            captureExecutor.shutdown()
+            analysisExecutor.shutdown()
+        }
+    }
+
+    LaunchedEffect(uiState.cameraMode, lifecycleOwner) {
+        val targetMode = uiState.cameraMode
+        val providerFuture = ProcessCameraProvider.getInstance(context)
+        providerFuture.addListener(
+            {
+                if (isDisposed.get() || latestCameraMode != targetMode || captureExecutor.isShutdown || analysisExecutor.isShutdown) {
+                    return@addListener
+                }
+                val provider = try {
+                    providerFuture.get()
+                } catch (_: Exception) {
+                    return@addListener
+                }
+                if (isDisposed.get()) {
+                    provider.unbindAll()
+                    return@addListener
+                }
+                cameraProvider = provider
+                provider.unbindAll()
+
+                if (targetMode == CameraMode.QR_SCAN) {
+                    qrAnalyzer.reset()
+                    // Dense Version 31-32 pairing QR (~145x145 modules) requires >=1080p frames;
+                    // CameraX ImageAnalysis otherwise defaults to 640x480.
+                    val qrResolutionSelector = ResolutionSelector.Builder()
+                        .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+                        .setResolutionStrategy(
+                            ResolutionStrategy(
+                                Size(1440, 1080),
+                                ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER,
+                            ),
+                        )
+                        .build()
+
+                    val qrPreview = Preview.Builder()
+                        .setResolutionSelector(qrResolutionSelector)
+                        .build()
+                        .also { it.surfaceProvider = previewView.surfaceProvider }
+
+                    val analysis = ImageAnalysis.Builder()
+                        .setResolutionSelector(qrResolutionSelector)
+                        .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                        .build()
+                        .also { it.setAnalyzer(analysisExecutor, qrAnalyzer) }
+
+                    imageCapture = null
+                    payloadProvider = null
+                    val boundCamera = provider.bindToLifecycle(
+                        lifecycleOwner,
+                        CameraSelector.DEFAULT_BACK_CAMERA,
+                        qrPreview,
+                        analysis,
+                    )
+                    camera = boundCamera
+
+                    val centerPoint = SurfaceOrientedMeteringPointFactory(1f, 1f).createPoint(0.5f, 0.5f)
+                    val afAction = FocusMeteringAction.Builder(centerPoint, FocusMeteringAction.FLAG_AF)
+                        .setAutoCancelDuration(3, TimeUnit.SECONDS)
+                        .build()
+                    boundCamera.cameraControl.startFocusAndMetering(afAction)
+                } else if (targetMode == CameraMode.CAPTURE) {
+                    val preview = Preview.Builder()
+                        .build()
+                        .also { it.surfaceProvider = previewView.surfaceProvider }
+
+                    val capture = ImageCapture.Builder()
+                        .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+                        .setFlashMode(
+                            if (uiState.flashEnabled) ImageCapture.FLASH_MODE_ON else ImageCapture.FLASH_MODE_OFF,
+                        )
+                        .build()
+
+                    imageCapture = capture
+                    payloadProvider = CameraXImagePayloadProvider(capture, captureExecutor)
+                    camera = provider.bindToLifecycle(
+                        lifecycleOwner,
+                        CameraSelector.DEFAULT_BACK_CAMERA,
+                        preview,
+                        capture,
+                    )
+                }
+            },
+            ContextCompat.getMainExecutor(context),
+        )
+    }
+
+    LaunchedEffect(uiState.flashEnabled, imageCapture) {
+        imageCapture?.flashMode =
+            if (uiState.flashEnabled) ImageCapture.FLASH_MODE_ON else ImageCapture.FLASH_MODE_OFF
+    }
+
+    DisposableEffect(camera, lifecycleOwner) {
+        val activeCamera = camera
+        if (activeCamera == null) {
+            zoomRatio = 1.0f
+            return@DisposableEffect onDispose {}
+        }
+        zoomRatio = activeCamera.cameraInfo.zoomState.value?.zoomRatio ?: 1.0f
+        val observer = Observer<ZoomState> { state ->
+            zoomRatio = state.zoomRatio
+        }
+        activeCamera.cameraInfo.zoomState.observe(lifecycleOwner, observer)
+        onDispose {
+            activeCamera.cameraInfo.zoomState.removeObserver(observer)
+        }
+    }
+
+    LaunchedEffect(focusTapPoint) {
+        if (focusTapPoint != null) {
+            kotlinx.coroutines.delay(850L)
+            focusTapPoint = null
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black),
+    ) {
+        AndroidView(
+            factory = {
+                var multiTouchActive = false
+                var singleTapDetected = false
+                val scaleListener = object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                    override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
+                        multiTouchActive = true
+                        currentOnCameraInteraction()
+                        return true
+                    }
+
+                    override fun onScale(detector: ScaleGestureDetector): Boolean {
+                        val activeCamera = camera ?: return true
+                        val state = activeCamera.cameraInfo.zoomState.value ?: return true
+                        val nextRatio = computePinchZoomRatio(
+                            currentRatio = state.zoomRatio,
+                            scaleFactor = detector.scaleFactor,
+                            minRatio = state.minZoomRatio,
+                            maxRatio = state.maxZoomRatio,
+                        )
+                        activeCamera.cameraControl.setZoomRatio(nextRatio)
+                        currentOnCameraInteraction()
+                        return true
+                    }
+                }
+                val scaleGestureDetector = ScaleGestureDetector(previewView.context, scaleListener).apply {
+                    isQuickScaleEnabled = false
+                }
+                val tapGestureDetector = GestureDetector(
+                    previewView.context,
+                    object : GestureDetector.SimpleOnGestureListener() {
+                        override fun onDown(e: MotionEvent): Boolean = true
+
+                        override fun onSingleTapUp(e: MotionEvent): Boolean {
+                            if (multiTouchActive || scaleGestureDetector.isInProgress) {
+                                return false
+                            }
+                            currentOnCameraInteraction()
+                            val point = previewView.meteringPointFactory.createPoint(e.x, e.y)
+                            val action = FocusMeteringAction.Builder(point, FocusMeteringAction.FLAG_AF)
+                                .setAutoCancelDuration(3, TimeUnit.SECONDS)
+                                .build()
+                            camera?.cameraControl?.startFocusAndMetering(action)
+                            focusTapPoint = Offset(e.x, e.y)
+                            singleTapDetected = true
+                            return true
+                        }
+                    },
+                )
+
+                previewView.apply {
+                    setOnTouchListener { v, event ->
+                        if (event.pointerCount > 1) {
+                            multiTouchActive = true
+                        }
+                        scaleGestureDetector.onTouchEvent(event)
+                        tapGestureDetector.onTouchEvent(event)
+                        if (singleTapDetected) {
+                            singleTapDetected = false
+                            v.performClick()
+                        }
+                        if (
+                            (event.actionMasked == MotionEvent.ACTION_UP ||
+                                event.actionMasked == MotionEvent.ACTION_CANCEL) &&
+                            event.pointerCount <= 1
+                        ) {
+                            multiTouchActive = false
+                        }
+                        true
+                    }
+                }
+            },
+            modifier = Modifier.fillMaxSize(),
+        )
+
+        // Tap-to-focus ring
+        focusTapPoint?.let { pt ->
+            Box(
+                modifier = Modifier
+                    .offset { IntOffset((pt.x - 32.dp.toPx()).roundToInt(), (pt.y - 32.dp.toPx()).roundToInt()) }
+                    .size(64.dp)
+                    .border(2.dp, Color(0xFF2DD4BF), CircleShape),
+            )
+        }
+
+        // Shutter flash animation
+        if (shutterFlashAlpha.value > 0.01f) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.White.copy(alpha = shutterFlashAlpha.value)),
+            )
+        }
+
+        // QR Reticle Overlay
+        if (isScanningQr) {
+            Box(
+                modifier = Modifier.fillMaxSize(),
+                contentAlignment = Alignment.Center,
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Canvas(modifier = Modifier.size(280.dp)) {
+                        drawRect(
+                            color = Color(0xFF2DD4BF),
+                            style = Stroke(width = 4.dp.toPx()),
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(16.dp))
+                    Surface(
+                        color = Color(0xCC0F172A),
+                        shape = RoundedCornerShape(16.dp),
+                    ) {
+                        Text(
+                            text = "Fill box with LanClip QR • Tap to focus",
+                            color = Color.White,
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                        )
+                    }
+                }
+            }
+        }
+
+        // Safe-area HUD overlays
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .safeDrawingPadding()
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.SpaceBetween,
+        ) {
+            // Top bar: Back button + Connection Status Pill + Secondary Actions
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f, fill = false),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    FilledTonalIconButton(
+                        onClick = onCloseCamera,
+                        colors = IconButtonDefaults.filledTonalIconButtonColors(
+                            containerColor = Color(0xAA0F172A),
+                            contentColor = Color.White,
+                        ),
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                            contentDescription = "Close camera",
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    StatusPill(status = uiState.status)
+                }
+
+                Spacer(modifier = Modifier.width(8.dp))
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (!isScanningQr) {
+                        FilledTonalIconButton(
+                            onClick = onOpenQrScan,
+                            colors = IconButtonDefaults.filledTonalIconButtonColors(
+                                containerColor = Color(0xAA0F172A),
+                                contentColor = Color.White,
+                            ),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.QrCodeScanner,
+                                contentDescription = "Scan QR",
+                            )
+                        }
+                    } else if (uiState.status is ConnectionStatus.Connected) {
+                        FilledTonalIconButton(
+                            onClick = onOpenCamera,
+                            colors = IconButtonDefaults.filledTonalIconButtonColors(
+                                containerColor = Color(0xAA0F172A),
+                                contentColor = Color.White,
+                            ),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.PhotoCamera,
+                                contentDescription = "Switch to capture",
+                            )
+                        }
+                    }
+
+                    if (uiState.status !is ConnectionStatus.Unpaired && !isScanningQr) {
+                        FilledTonalIconButton(
+                            onClick = onUnpair,
+                            colors = IconButtonDefaults.filledTonalIconButtonColors(
+                                containerColor = Color(0xAA0F172A),
+                                contentColor = Color(0xFFF87171),
+                            ),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.LinkOff,
+                                contentDescription = "Unpair and wipe keys",
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Bottom area: transient feedback + zoom badge + thumb-zone camera dock
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                FeedbackBanner(message = uiState.feedbackMessage)
+
+                if (uiState.feedbackMessage != null) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                }
+
+                ZoomPill(
+                    zoomRatio = zoomRatio,
+                    canReset = canResetZoom && camera != null,
+                    onResetZoom = {
+                        currentOnCameraInteraction()
+                        val state = camera?.cameraInfo?.zoomState?.value
+                        val resetRatio = if (state != null) {
+                            1.0f.coerceIn(state.minZoomRatio, maxOf(state.minZoomRatio, state.maxZoomRatio))
+                        } else {
+                            1.0f
+                        }
+                        camera?.cameraControl?.setZoomRatio(resetRatio)
+                    },
+                )
+
+                Spacer(modifier = Modifier.height(14.dp))
+
+                if (!isScanningQr) {
+                    val shutterEnabled = !uiState.isCapturing && uiState.status is ConnectionStatus.Connected
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceEvenly,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        FilledTonalButton(
+                            onClick = onCloseCamera,
+                            shape = RoundedCornerShape(24.dp),
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = Color(0xCC0F172A),
+                                contentColor = Color.White,
+                            ),
+                            modifier = Modifier.height(48.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(text = "Close")
+                        }
+
+                        Surface(
+                            onClick = { onCapture(payloadProvider) },
+                            enabled = shutterEnabled,
+                            shape = CircleShape,
+                            color = if (shutterEnabled) Color.White else Color(0xFF475569),
+                            modifier = Modifier
+                                .size(78.dp)
+                                .border(4.dp, Color(0xFF14B8A6), CircleShape)
+                                .clip(CircleShape)
+                                .semantics {
+                                    contentDescription = "Capture and send photo"
+                                },
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                if (uiState.isCapturing) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(34.dp),
+                                        color = Color(0xFF0D9488),
+                                        strokeWidth = 3.dp,
+                                    )
+                                }
+                            }
+                        }
+
+                        FilledTonalIconButton(
+                            onClick = onToggleFlash,
+                            colors = IconButtonDefaults.filledTonalIconButtonColors(
+                                containerColor = Color(0xCC0F172A),
+                                contentColor = if (uiState.flashEnabled) Color(0xFFFACC15) else Color.White,
+                            ),
+                            modifier = Modifier.size(48.dp),
+                        ) {
+                            Icon(
+                                imageVector = if (uiState.flashEnabled) Icons.Rounded.FlashOn else Icons.Rounded.FlashOff,
+                                contentDescription = "Toggle flash",
+                            )
+                        }
+                    }
+                } else {
+                    FilledTonalButton(
+                        onClick = onCloseCamera,
+                        shape = RoundedCornerShape(26.dp),
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = Color(0xCC0F172A),
+                            contentColor = Color.White,
+                        ),
+                        modifier = Modifier.height(50.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = null,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(text = "Close Camera")
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun FeedbackBanner(message: String?) {
+    AnimatedVisibility(
+        visible = message != null,
+        enter = fadeIn(),
+        exit = fadeOut(),
+    ) {
+        Surface(
+            color = Color(0xDD0F172A),
+            shape = RoundedCornerShape(20.dp),
+        ) {
+            Text(
+                text = message.orEmpty(),
+                color = Color.White,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun StatusPill(
+    status: ConnectionStatus,
+    modifier: Modifier = Modifier,
+) {
+    val (dotColor, label) = when (status) {
+        is ConnectionStatus.Connected -> Color(0xFF22C55E) to "Connected: ${status.host}"
+        is ConnectionStatus.SessionExpired -> Color(0xFFEF4444) to "Session Expired — Scan QR"
+        is ConnectionStatus.Unreachable -> if (status.reason == "DISABLED") {
+            Color(0xFFF59E0B) to "Host Disabled on PC"
+        } else {
+            Color(0xFFF59E0B) to "PC Unreachable"
+        }
+        is ConnectionStatus.Pairing -> Color(0xFF38BDF8) to "Pairing with ${status.host}..."
+        ConnectionStatus.Checking -> Color(0xFF94A3B8) to "Checking PC..."
+        ConnectionStatus.Unpaired -> Color(0xFF94A3B8) to "Not Paired"
+    }
+
+    Surface(
+        color = Color(0xCC0F172A),
+        shape = RoundedCornerShape(24.dp),
+        modifier = modifier,
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(10.dp)
+                    .clip(CircleShape)
+                    .background(dotColor),
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = label,
+                color = Color.White,
+                style = MaterialTheme.typography.labelLarge,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun ZoomPill(
+    zoomRatio: Float,
+    canReset: Boolean,
+    onResetZoom: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val label = formatZoomRatio(zoomRatio)
+    val shape = RoundedCornerShape(20.dp)
+    Surface(
+        onClick = onResetZoom,
+        enabled = canReset,
+        color = Color(0xCC0F172A),
+        shape = shape,
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (canReset) Color(0xFF14B8A6) else Color(0x44FFFFFF),
+        ),
+        modifier = modifier.semantics {
+            contentDescription = if (canReset) {
+                "Camera zoom $label, tap to reset to 1.0x"
+            } else {
+                "Camera zoom $label"
+            }
+        },
+    ) {
+        Text(
+            text = label,
+            color = if (canReset) Color(0xFF5EEAD4) else Color.White,
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+        )
+    }
+}
+
+internal fun computePinchZoomRatio(
+    currentRatio: Float,
+    scaleFactor: Float,
+    minRatio: Float,
+    maxRatio: Float,
+): Float {
+    val effectiveMax = maxOf(minRatio, maxRatio)
+    if (!currentRatio.isFinite() || currentRatio <= 0f) {
+        return 1.0f.coerceIn(minRatio, effectiveMax)
+    }
+    val clampedCurrent = currentRatio.coerceIn(minRatio, effectiveMax)
+    if (!scaleFactor.isFinite() || scaleFactor <= 0f) {
+        return clampedCurrent
+    }
+    return (clampedCurrent * scaleFactor).coerceIn(minRatio, effectiveMax)
+}
+
+internal fun formatZoomRatio(ratio: Float): String {
+    val safeRatio = if (ratio.isFinite() && ratio > 0f) ratio else 1.0f
+    return String.format(Locale.US, "%.1fx", safeRatio)
+}

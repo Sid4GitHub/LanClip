@@ -1,0 +1,440 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use anyhow::{anyhow, Result};
+use tokio::sync::mpsc;
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use windows::core::w;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, PostMessageW, PostQuitMessage,
+    RegisterClassW, TranslateMessage, HWND_MESSAGE, MSG, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
+    WM_KEYDOWN, WNDCLASSW,
+};
+
+use crate::crypto::{build_qr_payload, generate_ephemeral_pairing, PAIRING_TTL_SECS};
+use crate::notify::{init_notifications, show_toast};
+use crate::persistence::{delete_session, save_prefs, HostPrefs};
+use crate::qr_window::{close_qr_popup, show_qr_popup};
+use crate::security::RateLimiter;
+use crate::size_slider_window::{
+    bring_size_slider_to_front, close_size_slider_popup, show_size_slider_popup,
+};
+use crate::state::{format_image_kb, OperatingMode, PairingState, SharedState, UiCommand};
+
+const WM_APP_UI_WAKE: u32 = WM_APP + 1;
+const WM_APP_MENU_WAKE: u32 = WM_APP + 2;
+const WM_APP_TRAY_WAKE: u32 = WM_APP + 3;
+
+const EMBEDDED_TRAY_PNG: &[u8] = include_bytes!("../assets/lanclip_tray.png");
+
+fn build_embedded_icon() -> Result<Icon> {
+    let img = image::load_from_memory_with_format(EMBEDDED_TRAY_PNG, image::ImageFormat::Png)
+        .map_err(|e| anyhow!("Failed to decode embedded tray PNG: {e}"))?;
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    Icon::from_rgba(rgba.into_raw(), w, h)
+        .map_err(|e| anyhow!("Failed to create tray icon from RGBA: {e}"))
+}
+
+pub fn create_wake_window() -> Result<HWND> {
+    unsafe {
+        let hinst = GetModuleHandleW(None)?;
+        let cls = w!("LanClipWakeWindow");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(wake_wnd_proc),
+            hInstance: hinst.into(),
+            lpszClassName: cls,
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            cls,
+            w!("LanClipWake"),
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            None,
+            hinst,
+            None,
+        )?;
+        Ok(hwnd)
+    }
+}
+
+unsafe extern "system" fn wake_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+pub fn post_wake(hwnd: HWND) {
+    unsafe {
+        let _ = PostMessageW(hwnd, WM_APP_UI_WAKE, WPARAM(0), LPARAM(0));
+    }
+}
+
+pub fn run_tray_loop(
+    state: SharedState,
+    mut ui_rx: mpsc::UnboundedReceiver<UiCommand>,
+    wake_hwnd: HWND,
+    rate_limiter: Arc<RateLimiter>,
+) -> Result<()> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+    if let Err(err) = init_notifications() {
+        tracing::warn!(error = %err, "Failed to initialize Windows Toast AUMID");
+    }
+
+    let (initial_notif_enabled, initial_max_kb) = {
+        let st = state.blocking_read();
+        (st.notifications_enabled, st.max_image_kb)
+    };
+
+    let menu = Menu::new();
+    let mode_copy = CheckMenuItem::new("Copy Only (Default)", true, true, None);
+    let mode_paste = CheckMenuItem::new("Copy & Auto-Paste", true, false, None);
+    let mode_disabled = CheckMenuItem::new("Disabled", true, false, None);
+    let size_item = MenuItem::new(
+        format!("Image Size: {}...", format_image_kb(initial_max_kb)),
+        true,
+        None,
+    );
+    let toggle_notif = CheckMenuItem::new("Enable Notifications", true, initial_notif_enabled, None);
+    let show_qr = MenuItem::new("Show Pairing QR", true, None);
+    let unpair = MenuItem::new("Unpair Device", true, None);
+    let exit_item = MenuItem::new("Exit", true, None);
+
+    menu.append(&mode_copy)?;
+    menu.append(&mode_paste)?;
+    menu.append(&mode_disabled)?;
+    menu.append(&PredefinedMenuItem::separator())?;
+    menu.append(&size_item)?;
+    menu.append(&toggle_notif)?;
+    menu.append(&PredefinedMenuItem::separator())?;
+    menu.append(&show_qr)?;
+    menu.append(&unpair)?;
+    menu.append(&PredefinedMenuItem::separator())?;
+    menu.append(&exit_item)?;
+
+    let id_copy: MenuId = mode_copy.id().clone();
+    let id_paste: MenuId = mode_paste.id().clone();
+    let id_disabled: MenuId = mode_disabled.id().clone();
+    let id_size: MenuId = size_item.id().clone();
+    let id_notif: MenuId = toggle_notif.id().clone();
+    let id_qr: MenuId = show_qr.id().clone();
+    let id_unpair: MenuId = unpair.id().clone();
+    let id_exit: MenuId = exit_item.id().clone();
+
+    let icon = build_embedded_icon()?;
+    let tray_icon = Rc::new(
+        TrayIconBuilder::new()
+            .with_menu(Box::new(menu))
+            .with_menu_on_left_click(false)
+            .with_tooltip("LanClip — Copy Only")
+            .with_icon(icon)
+            .build()
+            .map_err(|e| anyhow!("Failed to build tray icon: {e}"))?,
+    );
+
+    // Route muda MenuEvent and TrayIconEvent callbacks through dedicated channels.
+    let (menu_tx, mut menu_rx) = mpsc::unbounded_channel::<MenuEvent>();
+    let (tray_tx, mut tray_rx) = mpsc::unbounded_channel::<TrayIconEvent>();
+    let wake_raw = wake_hwnd.0 as isize;
+    MenuEvent::set_event_handler(Some(move |event| {
+        let _ = menu_tx.send(event);
+        unsafe {
+            let _ = PostMessageW(HWND(wake_raw as *mut _), WM_APP_MENU_WAKE, WPARAM(0), LPARAM(0));
+        }
+    }));
+    TrayIconEvent::set_event_handler(Some(move |event| {
+        let _ = tray_tx.send(event);
+        unsafe {
+            let _ = PostMessageW(HWND(wake_raw as *mut _), WM_APP_TRAY_WAKE, WPARAM(0), LPARAM(0));
+        }
+    }));
+
+    let qr_hwnd: Rc<RefCell<Option<HWND>>> = Rc::new(RefCell::new(None));
+    let slider_hwnd: Rc<RefCell<Option<HWND>>> = Rc::new(RefCell::new(None));
+    let close_active_qr = |qr_ref: &Rc<RefCell<Option<HWND>>>| {
+        // Drop RefMut before DestroyWindow triggers WM_DESTROY -> on_closed -> borrow_mut().
+        let existing = qr_ref.borrow_mut().take();
+        if let Some(hwnd) = existing {
+            close_qr_popup(hwnd);
+        }
+    };
+    let close_active_slider = |slider_ref: &Rc<RefCell<Option<HWND>>>| {
+        let existing = slider_ref.borrow_mut().take();
+        if let Some(hwnd) = existing {
+            close_size_slider_popup(hwnd);
+        }
+    };
+
+    let apply_tooltip = |icon_ref: &tray_icon::TrayIcon, st: &crate::state::AppState| {
+        let mode_str = match st.mode {
+            OperatingMode::CopyOnly => "Copy Only",
+            OperatingMode::CopyAndAutoPaste => "Copy & Auto-Paste",
+            OperatingMode::Disabled => "Disabled",
+        };
+        let pair_str = match &st.pairing {
+            PairingState::Paired(s) => format!("Paired: {}", s.client_name),
+            PairingState::PairingOpen(_) => "Pairing Open".into(),
+            PairingState::Unpaired => "Unpaired".into(),
+        };
+        let size_str = format_image_kb(st.max_image_kb);
+        let _ = icon_ref.set_tooltip(Some(format!("LanClip — {mode_str} ({pair_str}, Size: {size_str})")));
+    };
+    let update_tooltip = |st: &crate::state::AppState| apply_tooltip(&tray_icon, st);
+    {
+        let st = state.blocking_read();
+        update_tooltip(&st);
+    }
+
+    let size_item_for_slider = size_item.clone();
+    let toggle_slider_popup = |toggle_if_open: bool| {
+        if let Some(existing) = *slider_hwnd.borrow() {
+            if toggle_if_open {
+                close_active_slider(&slider_hwnd);
+            } else {
+                bring_size_slider_to_front(existing);
+            }
+            return;
+        }
+        let initial_kb = state.blocking_read().max_image_kb;
+        let state_for_change = state.clone();
+        let size_item_ref = size_item_for_slider.clone();
+        let tray_for_change = tray_icon.clone();
+        let on_change = Box::new(move |new_kb: Option<u32>, should_save: bool| {
+            let (notif_enabled, menu_label) = {
+                let mut st = state_for_change.blocking_write();
+                st.max_image_kb = new_kb;
+                let mode_str = match st.mode {
+                    OperatingMode::CopyOnly => "Copy Only",
+                    OperatingMode::CopyAndAutoPaste => "Copy & Auto-Paste",
+                    OperatingMode::Disabled => "Disabled",
+                };
+                let pair_str = match &st.pairing {
+                    PairingState::Paired(s) => format!("Paired: {}", s.client_name),
+                    PairingState::PairingOpen(_) => "Pairing Open".into(),
+                    PairingState::Unpaired => "Unpaired".into(),
+                };
+                let size_str = format_image_kb(new_kb);
+                let _ = tray_for_change.set_tooltip(Some(format!(
+                    "LanClip — {mode_str} ({pair_str}, Size: {size_str})"
+                )));
+                (st.notifications_enabled, format!("Image Size: {size_str}..."))
+            };
+            size_item_ref.set_text(menu_label);
+            if should_save {
+                let _ = save_prefs(&HostPrefs {
+                    notifications_enabled: notif_enabled,
+                    max_image_kb: new_kb,
+                });
+            }
+        });
+
+        let slider_ref = slider_hwnd.clone();
+        let on_closed = Box::new(move || {
+            *slider_ref.borrow_mut() = None;
+        });
+
+        match show_size_slider_popup(initial_kb, on_change, on_closed) {
+            Ok(hwnd) => {
+                *slider_hwnd.borrow_mut() = Some(hwnd);
+                tracing::info!(initial_kb = ?initial_kb, "Opened image size slider panel");
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "Failed to open image size slider flyout");
+            }
+        }
+    };
+
+    let mut msg = MSG::default();
+    unsafe {
+        while GetMessageW(&mut msg, None, 0, 0).into() {
+            if msg.message == WM_KEYDOWN && msg.wParam.0 == 27 {
+                close_active_slider(&slider_hwnd);
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+
+            // Drain async UI commands from tokio server/security handlers
+            while let Ok(cmd) = ui_rx.try_recv() {
+                match cmd {
+                    UiCommand::CloseQrWindow => {
+                        close_active_qr(&qr_hwnd);
+                    }
+                    UiCommand::NotifyInfo { title, body } => {
+                        show_toast(&title, &body, false);
+                    }
+                    UiCommand::NotifySecurityWarning { title, body } => {
+                        show_toast(&title, &body, true);
+                    }
+                    UiCommand::RefreshTrayStatus => {
+                        let st = state.blocking_read();
+                        update_tooltip(&st);
+                    }
+                }
+            }
+
+            // Drain tray menu events
+            let mut should_exit = false;
+            while let Ok(event) = menu_rx.try_recv() {
+                if event.id == id_copy {
+                    mode_copy.set_checked(true);
+                    mode_paste.set_checked(false);
+                    mode_disabled.set_checked(false);
+                    let mut st = state.blocking_write();
+                    st.mode = OperatingMode::CopyOnly;
+                    update_tooltip(&st);
+                } else if event.id == id_paste {
+                    mode_copy.set_checked(false);
+                    mode_paste.set_checked(true);
+                    mode_disabled.set_checked(false);
+                    let mut st = state.blocking_write();
+                    st.mode = OperatingMode::CopyAndAutoPaste;
+                    update_tooltip(&st);
+                } else if event.id == id_disabled {
+                    mode_copy.set_checked(false);
+                    mode_paste.set_checked(false);
+                    mode_disabled.set_checked(true);
+                    let mut st = state.blocking_write();
+                    st.mode = OperatingMode::Disabled;
+                    update_tooltip(&st);
+                } else if event.id == id_size {
+                    toggle_slider_popup(false);
+                } else if event.id == id_notif {
+                    let enabled = toggle_notif.is_checked();
+                    let max_kb = {
+                        let mut st = state.blocking_write();
+                        st.notifications_enabled = enabled;
+                        st.max_image_kb
+                    };
+                    let _ = save_prefs(&HostPrefs {
+                        notifications_enabled: enabled,
+                        max_image_kb: max_kb,
+                    });
+                } else if event.id == id_qr {
+                    let mut st = state.blocking_write();
+                    match &st.pairing {
+                        PairingState::Paired(existing) => {
+                            let name = existing.client_name.clone();
+                            show_toast(
+                                "Already Paired",
+                                &format!("Paired with {name}. Click 'Unpair Device' before pairing a new device."),
+                                false,
+                            );
+                        }
+                        PairingState::PairingOpen(_) => {
+                            // Keep existing popup if already open
+                            show_toast("Pairing Already Open", "Scan the displayed QR code with LanClip.", false);
+                        }
+                        PairingState::Unpaired => {
+                            // Clear prior pre-auth rate limit entries when user explicitly opens QR pairing.
+                            rate_limiter.clear_all();
+                            let ip_str = st.bound_ip.to_string();
+                            let port = st.bound_port;
+                            let host_name = st.host_name.clone();
+                            match generate_ephemeral_pairing(ip_str.clone(), port) {
+                                Ok(pairing) => match build_qr_payload(&host_name, &pairing) {
+                                    Ok(json) => {
+                                        st.pairing = PairingState::PairingOpen(pairing);
+                                        update_tooltip(&st);
+                                        drop(st);
+
+                                        close_active_qr(&qr_hwnd);
+                                        let state_for_close = state.clone();
+                                        let qr_ref = qr_hwnd.clone();
+                                        let on_closed = Box::new(move || {
+                                            *qr_ref.borrow_mut() = None;
+                                            let mut st = state_for_close.blocking_write();
+                                            if matches!(st.pairing, PairingState::PairingOpen(_)) {
+                                                st.pairing = PairingState::Unpaired;
+                                            }
+                                            st.send_ui(UiCommand::RefreshTrayStatus);
+                                        });
+
+                                        match show_qr_popup(
+                                            &json,
+                                            &host_name,
+                                            &format!("{ip_str}:{port}"),
+                                            PAIRING_TTL_SECS,
+                                            on_closed,
+                                        ) {
+                                            Ok(hwnd) => {
+                                                *qr_hwnd.borrow_mut() = Some(hwnd);
+                                                tracing::info!(addr = %format!("{ip_str}:{port}"), "Opened pairing QR window");
+                                            }
+                                            Err(err) => {
+                                                tracing::error!(error = %err, "Failed to open QR popup window");
+                                                let mut st = state.blocking_write();
+                                                st.pairing = PairingState::Unpaired;
+                                                update_tooltip(&st);
+                                            }
+                                        }
+                                    }
+                                    Err(e) => tracing::error!(error = %e, "Failed to serialize QR JSON"),
+                                },
+                                Err(e) => tracing::error!(error = %e, "Failed to generate pairing keys"),
+                            }
+                        }
+                    }
+                } else if event.id == id_unpair {
+                    close_active_qr(&qr_hwnd);
+                    let mut st = state.blocking_write();
+                    st.pairing = PairingState::Unpaired;
+                    if let Err(err) = delete_session() {
+                        tracing::error!(error = %err, "Failed to remove session.bin");
+                    }
+                    update_tooltip(&st);
+                    st.notify_info("LanClip Unpaired", "Paired device session wiped. Ready for a new QR pairing.");
+                } else if event.id == id_exit {
+                    close_active_slider(&slider_hwnd);
+                    close_active_qr(&qr_hwnd);
+                    PostQuitMessage(0);
+                    should_exit = true;
+                    break;
+                }
+            }
+            if should_exit {
+                break;
+            }
+
+            while let Ok(tray_event) = tray_rx.try_recv() {
+                if let TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                } = tray_event
+                {
+                    toggle_slider_popup(true);
+                }
+            }
+        }
+
+        CoUninitialize();
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_embedded_tray_png() {
+        let _icon = build_embedded_icon().expect("embedded tray PNG should decode cleanly");
+    }
+}

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Android XML <domain-config> does not support raw IPv4 CIDR ranges for dynamic LAN IPs.
+  Cleartext HTTP is permitted here in XML and strictly constrained in Kotlin by Rfc1918Validator
+  + WifiNetworkMonitor so traffic only ever routes to RFC 1918 addresses over TRANSPORT_WIFI.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>
