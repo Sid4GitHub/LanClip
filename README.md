@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="windows-host/assets/lanclip_icon_256.png" alt="LanClip Logo" width="128" />
+</p>
+
 # LanClip
 
 LanClip is a local-first, post-quantum-encrypted LAN camera-to-clipboard bridge for Android and Windows. Snap a photo directly into volatile memory on your phone and copy or auto-paste it as a bitmap (`CF_DIB`) onto your Windows PC over private Wi-Fi—with zero cloud relays and zero photo files written to phone storage.
