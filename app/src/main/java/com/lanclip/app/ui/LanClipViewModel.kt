@@ -93,7 +93,9 @@ internal object LanClipStateTransitions {
             feedbackMessage = reasonFeedback ?: state.feedbackMessage,
         )
 
-    fun targetCameraModeAfterCrop(source: CropSource, status: ConnectionStatus): CameraMode =
+    fun cameraModeAfterCropConfirm(): CameraMode = CameraMode.OFF
+
+    fun cameraModeAfterCropCancel(source: CropSource, status: ConnectionStatus): CameraMode =
         if (source == CropSource.CAMERA && status is ConnectionStatus.Connected) {
             CameraMode.CAPTURE
         } else {
@@ -465,7 +467,7 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
         if (currentState.isCapturing) return
 
         _uiState.update { state ->
-            val nextMode = LanClipStateTransitions.targetCameraModeAfterCrop(crop.source, state.status)
+            val nextMode = LanClipStateTransitions.cameraModeAfterCropCancel(crop.source, state.status)
             state.copy(
                 pendingCrop = null,
                 cameraMode = nextMode,
@@ -613,18 +615,10 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
             }
 
             _uiState.update { state ->
-                val returnCameraMode = cropSourceForReturn?.let { source ->
-                    val statusAfterResult = when (sendResult) {
-                        is ImageSendResult.Success -> ConnectionStatus.Connected(
-                            session.host,
-                            if (sendResult.status == "pasted") "auto_paste" else "copy_only",
-                        )
-                        ImageSendResult.SessionExpired -> ConnectionStatus.SessionExpired(session.host)
-                        is ImageSendResult.Rejected -> state.status
-                        ImageSendResult.Unreachable -> ConnectionStatus.Unreachable(session.host, "Unreachable")
-                    }
-                    LanClipStateTransitions.targetCameraModeAfterCrop(source, statusAfterResult)
+                val returnCameraMode = cropSourceForReturn?.let {
+                    LanClipStateTransitions.cameraModeAfterCropConfirm()
                 }
+                val returnFlashEnabled = if (returnCameraMode == CameraMode.OFF) false else state.flashEnabled
 
                 when (sendResult) {
                     is ImageSendResult.Success -> {
@@ -643,6 +637,7 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
                             maxImageKb = sendResult.maxImageKb,
                             pendingCrop = null,
                             cameraMode = returnCameraMode ?: state.cameraMode,
+                            flashEnabled = returnFlashEnabled,
                             feedbackMessage = msg,
                             lastCaptureSummary = summary,
                             captureSuccessTick = state.captureSuccessTick + 1L,
@@ -658,12 +653,14 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
                     is ImageSendResult.Rejected -> state.copy(
                         pendingCrop = null,
                         cameraMode = returnCameraMode ?: state.cameraMode,
+                        flashEnabled = returnFlashEnabled,
                         feedbackMessage = "Host rejected: ${sendResult.message}",
                     )
                     ImageSendResult.Unreachable -> state.copy(
                         status = ConnectionStatus.Unreachable(session.host, "Unreachable"),
                         pendingCrop = null,
                         cameraMode = returnCameraMode ?: state.cameraMode,
+                        flashEnabled = returnFlashEnabled,
                         feedbackMessage = "PC unreachable — check Wi-Fi or re-scan",
                     )
                 }

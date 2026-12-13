@@ -53,20 +53,24 @@ import androidx.compose.material.icons.rounded.LinkOff
 import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Checkbox
-import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -189,6 +193,7 @@ private fun StandbyHomeContent(
     val isConnected = status is ConnectionStatus.Connected
     val canRetry = status is ConnectionStatus.Unreachable || status is ConnectionStatus.SessionExpired
     val showUnpair = status !is ConnectionStatus.Unpaired && status !is ConnectionStatus.Checking
+    var showSettingsSheet by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -249,6 +254,19 @@ private fun StandbyHomeContent(
                             contentDescription = "Unpair and wipe keys",
                         )
                     }
+                }
+
+                FilledTonalIconButton(
+                    onClick = { showSettingsSheet = true },
+                    colors = IconButtonDefaults.filledTonalIconButtonColors(
+                        containerColor = Color(0xFF1E293B),
+                        contentColor = Color.White,
+                    ),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Settings,
+                        contentDescription = "Settings",
+                    )
                 }
             }
         }
@@ -448,28 +466,6 @@ private fun StandbyHomeContent(
                 }
             }
 
-            Surface(
-                color = Color(0xFF111827),
-                shape = RoundedCornerShape(20.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .border(1.dp, Color(0xFF1E293B), RoundedCornerShape(20.dp)),
-            ) {
-                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)) {
-                    CropOptionCheckboxRow(
-                        checked = uiState.cropAfterCameraCapture,
-                        title = "Crop after camera capture",
-                        onCheckedChange = onToggleCropCamera,
-                    )
-                    HorizontalDivider(color = Color(0xFF1E293B), thickness = 1.dp)
-                    CropOptionCheckboxRow(
-                        checked = uiState.cropAfterGalleryShare,
-                        title = "Crop shared image from gallery",
-                        onCheckedChange = onToggleCropGallery,
-                    )
-                }
-            }
-
             Spacer(modifier = Modifier.height(14.dp))
 
             if (isConnected) {
@@ -576,6 +572,16 @@ private fun StandbyHomeContent(
 
             Spacer(modifier = Modifier.height(8.dp))
         }
+    }
+
+    if (showSettingsSheet) {
+        LanClipSettingsSheet(
+            cropAfterCameraCapture = uiState.cropAfterCameraCapture,
+            cropAfterGalleryShare = uiState.cropAfterGalleryShare,
+            onToggleCropCamera = onToggleCropCamera,
+            onToggleCropGallery = onToggleCropGallery,
+            onDismiss = { showSettingsSheet = false },
+        )
     }
 }
 
@@ -1086,35 +1092,134 @@ private fun ActiveCameraContent(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun CropOptionCheckboxRow(
+fun LanClipSettingsSheet(
+    cropAfterCameraCapture: Boolean,
+    cropAfterGalleryShare: Boolean,
+    onToggleCropCamera: (Boolean) -> Unit,
+    onToggleCropGallery: (Boolean) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = Color(0xFF111827),
+        contentColor = Color.White,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 28.dp),
+        ) {
+            Text(
+                text = "Settings",
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = Color.White,
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = "Configure cropping before images are sent to your PC.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = Color(0xFF94A3B8),
+            )
+
+            Spacer(modifier = Modifier.height(18.dp))
+
+            Surface(
+                color = Color(0xFF0B1120),
+                shape = RoundedCornerShape(20.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.dp, Color(0xFF1E293B), RoundedCornerShape(20.dp)),
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
+                    SettingsSwitchRow(
+                        checked = cropAfterCameraCapture,
+                        title = "Crop after camera capture",
+                        subtitle = "Review and crop after snapping a photo",
+                        onCheckedChange = onToggleCropCamera,
+                    )
+                    HorizontalDivider(color = Color(0xFF1E293B), thickness = 1.dp)
+                    SettingsSwitchRow(
+                        checked = cropAfterGalleryShare,
+                        title = "Crop shared image from gallery",
+                        subtitle = "Open crop editor when sharing to LanClip",
+                        onCheckedChange = onToggleCropGallery,
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(20.dp))
+
+            Button(
+                onClick = onDismiss,
+                shape = RoundedCornerShape(26.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = Color(0xFF14B8A6),
+                    contentColor = Color(0xFF042F2E),
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(52.dp),
+            ) {
+                Text(
+                    text = "Done",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsSwitchRow(
     checked: Boolean,
     title: String,
+    subtitle: String,
     onCheckedChange: (Boolean) -> Unit,
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(14.dp))
-            .clickable(role = Role.Checkbox) { onCheckedChange(!checked) }
-            .padding(horizontal = 6.dp, vertical = 4.dp),
+            .clickable(role = Role.Switch) { onCheckedChange(!checked) }
+            .padding(vertical = 12.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Checkbox(
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .padding(end = 12.dp),
+        ) {
+            Text(
+                text = title,
+                color = Color(0xFFF1F5F9),
+                style = MaterialTheme.typography.bodyLarge,
+                fontWeight = FontWeight.Medium,
+            )
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = subtitle,
+                color = Color(0xFF94A3B8),
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+        Switch(
             checked = checked,
             onCheckedChange = null,
-            colors = CheckboxDefaults.colors(
-                checkedColor = Color(0xFF14B8A6),
-                uncheckedColor = Color(0xFF64748B),
-                checkmarkColor = Color(0xFF042F2E),
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = Color(0xFF042F2E),
+                checkedTrackColor = Color(0xFF14B8A6),
+                uncheckedThumbColor = Color(0xFF94A3B8),
+                uncheckedTrackColor = Color(0xFF1E293B),
+                uncheckedBorderColor = Color(0xFF334155),
             ),
-        )
-        Spacer(modifier = Modifier.width(8.dp))
-        Text(
-            text = title,
-            color = Color(0xFFE2E8F0),
-            style = MaterialTheme.typography.bodyMedium,
-            fontWeight = FontWeight.Medium,
         )
     }
 }
