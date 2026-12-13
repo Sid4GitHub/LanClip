@@ -18,7 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::crypto::{build_qr_payload, generate_ephemeral_pairing, PAIRING_TTL_SECS};
 use crate::notify::{init_notifications, show_toast};
-use crate::persistence::{delete_session, save_prefs, HostPrefs};
+use crate::persistence::{delete_session, save_prefs};
 use crate::qr_window::{close_qr_popup, show_qr_popup};
 use crate::security::RateLimiter;
 use crate::size_slider_window::{
@@ -98,9 +98,9 @@ pub fn run_tray_loop(
         tracing::warn!(error = %err, "Failed to initialize Windows Toast AUMID");
     }
 
-    let (initial_notif_enabled, initial_max_kb) = {
+    let (initial_notif_enabled, initial_max_kb, initial_save_docs) = {
         let st = state.blocking_read();
-        (st.notifications_enabled, st.max_image_kb)
+        (st.notifications_enabled, st.max_image_kb, st.save_to_documents)
     };
 
     let menu = Menu::new();
@@ -110,6 +110,12 @@ pub fn run_tray_loop(
     let size_item = MenuItem::new(
         format!("Image Size: {}...", format_image_kb(initial_max_kb)),
         true,
+        None,
+    );
+    let toggle_save_docs = CheckMenuItem::new(
+        "Save Images to Documents\\LanClip",
+        true,
+        initial_save_docs,
         None,
     );
     let toggle_notif = CheckMenuItem::new("Enable Notifications", true, initial_notif_enabled, None);
@@ -122,6 +128,7 @@ pub fn run_tray_loop(
     menu.append(&mode_disabled)?;
     menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&size_item)?;
+    menu.append(&toggle_save_docs)?;
     menu.append(&toggle_notif)?;
     menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&show_qr)?;
@@ -133,6 +140,7 @@ pub fn run_tray_loop(
     let id_paste: MenuId = mode_paste.id().clone();
     let id_disabled: MenuId = mode_disabled.id().clone();
     let id_size: MenuId = size_item.id().clone();
+    let id_save_docs: MenuId = toggle_save_docs.id().clone();
     let id_notif: MenuId = toggle_notif.id().clone();
     let id_qr: MenuId = show_qr.id().clone();
     let id_unpair: MenuId = unpair.id().clone();
@@ -217,7 +225,7 @@ pub fn run_tray_loop(
         let size_item_ref = size_item_for_slider.clone();
         let tray_for_change = tray_icon.clone();
         let on_change = Box::new(move |new_kb: Option<u32>, should_save: bool| {
-            let (notif_enabled, menu_label) = {
+            let (prefs, menu_label) = {
                 let mut st = state_for_change.blocking_write();
                 st.max_image_kb = new_kb;
                 let mode_str = match st.mode {
@@ -234,14 +242,11 @@ pub fn run_tray_loop(
                 let _ = tray_for_change.set_tooltip(Some(format!(
                     "LanClip — {mode_str} ({pair_str}, Size: {size_str})"
                 )));
-                (st.notifications_enabled, format!("Image Size: {size_str}..."))
+                (st.prefs(), format!("Image Size: {size_str}..."))
             };
             size_item_ref.set_text(menu_label);
             if should_save {
-                let _ = save_prefs(&HostPrefs {
-                    notifications_enabled: notif_enabled,
-                    max_image_kb: new_kb,
-                });
+                let _ = save_prefs(&prefs);
             }
         });
 
@@ -315,17 +320,22 @@ pub fn run_tray_loop(
                     update_tooltip(&st);
                 } else if event.id == id_size {
                     toggle_slider_popup(false);
+                } else if event.id == id_save_docs {
+                    let enabled = toggle_save_docs.is_checked();
+                    let prefs = {
+                        let mut st = state.blocking_write();
+                        st.save_to_documents = enabled;
+                        st.prefs()
+                    };
+                    let _ = save_prefs(&prefs);
                 } else if event.id == id_notif {
                     let enabled = toggle_notif.is_checked();
-                    let max_kb = {
+                    let prefs = {
                         let mut st = state.blocking_write();
                         st.notifications_enabled = enabled;
-                        st.max_image_kb
+                        st.prefs()
                     };
-                    let _ = save_prefs(&HostPrefs {
-                        notifications_enabled: enabled,
-                        max_image_kb: max_kb,
-                    });
+                    let _ = save_prefs(&prefs);
                 } else if event.id == id_qr {
                     let mut st = state.blocking_write();
                     match &st.pairing {

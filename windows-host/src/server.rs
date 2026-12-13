@@ -10,7 +10,7 @@ use axum::{Json, Router};
 use image::ImageFormat;
 use serde::Serialize;
 
-use crate::clipboard::{decode_to_dib_bytes, inject_ctrl_v, write_dib_to_clipboard};
+use crate::clipboard::{decode_and_process_image, inject_ctrl_v, write_dib_to_clipboard};
 use crate::crypto::{
     complete_server_handshake, decrypt_lclp_payload, parse_lclp_header, HandshakeRequest,
     HandshakeResponse, FLAG_JPEG, FLAG_PING, FLAG_WEBP,
@@ -325,13 +325,14 @@ async fn handle_image(
     };
     let incoming_mac = resolve_mac_async(mac_resolver, peer_v4, bound_ip).await;
 
-    let (k_c2s, mode, max_image_kb, client_name, updated_session) = {
+    let (k_c2s, mode, max_image_kb, save_to_documents, client_name, updated_session) = {
         let mut app = srv.app.write().await;
         if app.mode == OperatingMode::Disabled {
             return Err(AppError::Disabled);
         }
         let mode = app.mode;
         let max_image_kb = app.max_image_kb;
+        let save_to_documents = app.save_to_documents;
 
         let k_c2s = match &app.pairing {
             PairingState::Paired(session) => {
@@ -370,7 +371,14 @@ async fn handle_image(
             _ => unreachable!(),
         };
 
-        (plaintext, mode, max_image_kb, updated_session.client_name.clone(), updated_session)
+        (
+            plaintext,
+            mode,
+            max_image_kb,
+            save_to_documents,
+            updated_session.client_name.clone(),
+            updated_session,
+        )
     };
 
     srv.rate_limiter.clear(peer.ip());
@@ -382,9 +390,11 @@ async fn handle_image(
     };
 
     let auto_paste = mode == OperatingMode::CopyAndAutoPaste;
+    let should_save = save_to_documents && mode != OperatingMode::Disabled;
     let incoming_bytes = k_c2s.len();
-    let (pasted, dib_bytes) = tokio::task::spawn_blocking(move || -> Result<(bool, usize), AppError> {
-        let dib = decode_to_dib_bytes(&k_c2s, img_format, max_image_kb)?;
+    let (pasted, dib_bytes, saved_path) = tokio::task::spawn_blocking(move || -> Result<(bool, usize, Option<std::path::PathBuf>), AppError> {
+        let (dib, saved_path) =
+            decode_and_process_image(&k_c2s, img_format, max_image_kb, should_save)?;
         let dib_len = dib.len();
         write_dib_to_clipboard(&dib).map_err(|e| AppError::Internal(e.to_string()))?;
         let mut pasted = false;
@@ -395,7 +405,7 @@ async fn handle_image(
                 pasted = true;
             }
         }
-        Ok((pasted, dib_len))
+        Ok((pasted, dib_len, saved_path))
     })
     .await
     .map_err(|e| AppError::Internal(e.to_string()))??;
@@ -411,6 +421,7 @@ async fn handle_image(
         incoming_bytes,
         dib_bytes,
         max_image_kb = ?max_image_kb,
+        saved_path = ?saved_path,
         pasted,
         "Image copied to clipboard"
     );
@@ -419,10 +430,12 @@ async fn handle_image(
     {
         let app = srv.app.read().await;
         let verb = if pasted { "Copied & pasted" } else { "Copied" };
-        app.notify_info(
-            "LanClip Image Received",
-            format!("{verb} photo from {client_name} ({peer_v4})"),
-        );
+        let body = if saved_path.is_some() {
+            format!("{verb} photo from {client_name} ({peer_v4}) & saved to Documents\\LanClip")
+        } else {
+            format!("{verb} photo from {client_name} ({peer_v4})")
+        };
+        app.notify_info("LanClip Image Received", body);
     }
 
     Ok(Json(ImageResponse {
@@ -468,6 +481,7 @@ mod tests {
             pairing,
             notifications_enabled,
             max_image_kb: None,
+            save_to_documents: false,
             host_name: "TEST-HOST".into(),
             bound_ip: Ipv4Addr::new(192, 168, 1, 10),
             netmask: Ipv4Addr::new(255, 255, 255, 0),
@@ -659,6 +673,7 @@ mod tests {
             pairing: PairingState::Paired(session),
             notifications_enabled: false,
             max_image_kb: Some(150),
+            save_to_documents: false,
             host_name: "TEST-HOST".into(),
             bound_ip: Ipv4Addr::new(192, 168, 1, 10),
             netmask: Ipv4Addr::new(255, 255, 255, 0),
@@ -683,5 +698,57 @@ mod tests {
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(json["max_image_kb"], 150);
+    }
+
+    #[tokio::test]
+    async fn disabled_mode_rejects_image_without_clipboard_or_save() {
+        use http_body_util::BodyExt;
+
+        let sid = [0xCC; 16];
+        let k_c2s = [0x55; 32];
+        let phone_mac = [0xAA, 0xBB, 0xCC, 0x11, 0x22, 0x33];
+        let phone_ip = Ipv4Addr::new(192, 168, 1, 52);
+        let session = SessionState {
+            sid,
+            k_c2s: Zeroizing::new(k_c2s),
+            k_s2c: Zeroizing::new([0x66; 32]),
+            last_seq_num: 0,
+            client_name: "Pixel".into(),
+            port: 54821,
+            paired_mac: Some(phone_mac),
+        };
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut map = HashMap::new();
+        map.insert(phone_ip, phone_mac);
+        let state = Arc::new(tokio::sync::RwLock::new(AppState {
+            mode: OperatingMode::Disabled,
+            pairing: PairingState::Paired(session),
+            notifications_enabled: false,
+            max_image_kb: None,
+            save_to_documents: true,
+            host_name: "TEST-HOST".into(),
+            bound_ip: Ipv4Addr::new(192, 168, 1, 10),
+            netmask: Ipv4Addr::new(255, 255, 255, 0),
+            bound_port: 54821,
+            ui_tx: Some(tx),
+            mac_resolver: Arc::new(MockMacResolver(Mutex::new(map))),
+        }));
+        let app = build_router(state, Arc::new(RateLimiter::default()));
+
+        let img_frame = build_lclp_frame_for_test(FLAG_JPEG, &sid, 1, [1, 2, 3, 4], &k_c2s, b"fake");
+        let req = with_connect_info(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/image")
+                .header("X-LanClip-Client", "android-v1")
+                .body(Body::from(img_frame))
+                .unwrap(),
+            phone_ip,
+        );
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["error"], "DISABLED");
     }
 }

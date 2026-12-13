@@ -1,7 +1,9 @@
 package com.lanclip.app
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -17,6 +19,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
+import androidx.core.content.IntentCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -31,6 +34,8 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+
+        dispatchIncomingShareIntent(intent)
 
         setContent {
             val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -109,12 +114,37 @@ class MainActivity : ComponentActivity() {
                     onCameraInteraction = viewModel::onCameraInteraction,
                     onToggleFlash = viewModel::toggleFlash,
                     onCapture = viewModel::captureAndSend,
+                    onToggleCropCamera = viewModel::setCropAfterCameraCapture,
+                    onToggleCropGallery = viewModel::setCropAfterGalleryShare,
+                    onConfirmCrop = viewModel::confirmCrop,
+                    onCancelCrop = viewModel::cancelCrop,
                     onQrDecoded = viewModel::onQrDecoded,
                     onQrInvalid = viewModel::onQrInvalid,
                     onRefreshStatus = viewModel::refreshConnectionStatus,
                     onUnpair = viewModel::unpairDevice,
                 )
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        dispatchIncomingShareIntent(intent)
+    }
+
+    private fun dispatchIncomingShareIntent(intent: Intent?) {
+        if (intent?.action != Intent.ACTION_SEND) return
+        val mime = intent.type
+        if (mime != null && !mime.startsWith("image/", ignoreCase = true)) {
+            intent.action = null
+            return
+        }
+        val streamUri = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
+            ?: intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
+        intent.action = null
+        if (streamUri != null) {
+            viewModel.handleSharedImage(streamUri)
         }
     }
 }

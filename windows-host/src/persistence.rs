@@ -29,11 +29,13 @@ struct SessionDiskRecord {
     paired_mac_b64: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostPrefs {
     pub notifications_enabled: bool,
     #[serde(default)]
     pub max_image_kb: Option<u32>,
+    #[serde(default)]
+    pub save_to_documents: bool,
 }
 
 impl Default for HostPrefs {
@@ -41,6 +43,7 @@ impl Default for HostPrefs {
         Self {
             notifications_enabled: true,
             max_image_kb: None,
+            save_to_documents: false,
         }
     }
 }
@@ -230,8 +233,12 @@ mod tests {
         let legacy: HostPrefs = serde_json::from_str(r#"{"notifications_enabled":false}"#).unwrap();
         assert!(!legacy.notifications_enabled);
         assert_eq!(legacy.max_image_kb, None);
+        assert!(!legacy.save_to_documents);
 
-        let low: HostPrefs = serde_json::from_str(r#"{"notifications_enabled":true,"max_image_kb":10}"#).unwrap();
+        let low: HostPrefs = serde_json::from_str(r#"{"notifications_enabled":true,"max_image_kb":10,"save_to_documents":true}"#).unwrap();
         assert_eq!(clamp_image_kb(low.max_image_kb), Some(50));
+        assert!(low.save_to_documents);
+
+        assert!(!HostPrefs::default().save_to_documents);
     }
 }

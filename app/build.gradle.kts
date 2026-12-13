@@ -102,6 +102,7 @@ dependencies {
     implementation(libs.okhttp)
     implementation(libs.bouncycastle.bcprov)
     implementation(libs.androidx.datastore.preferences)
+    implementation(libs.androidx.exifinterface)
 
     testImplementation(libs.junit)
     testImplementation(libs.org.json)

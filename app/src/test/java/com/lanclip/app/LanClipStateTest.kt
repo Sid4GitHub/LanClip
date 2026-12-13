@@ -2,20 +2,25 @@ package com.lanclip.app
 
 import com.lanclip.app.ui.CameraMode
 import com.lanclip.app.ui.ConnectionStatus
+import com.lanclip.app.ui.CropSource
 import com.lanclip.app.ui.LanClipStateTransitions
 import com.lanclip.app.ui.LanClipUiState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Test
 
 class LanClipStateTest {
 
     @Test
-    fun defaultStateStartsWithCameraOffToSaveBattery() {
+    fun defaultStateStartsWithCameraOffAndCropCheckboxesUnchecked() {
         val initial = LanClipUiState()
         assertEquals(CameraMode.OFF, initial.cameraMode)
         assertFalse(initial.flashEnabled)
+        assertFalse(initial.cropAfterCameraCapture)
+        assertFalse(initial.cropAfterGalleryShare)
+        assertNull(initial.pendingCrop)
     }
 
     @Test
@@ -53,5 +58,22 @@ class LanClipStateTest {
         val qrMode = LanClipStateTransitions.openQrScanner(captureWithFlash)
         assertEquals(CameraMode.QR_SCAN, qrMode.cameraMode)
         assertFalse(qrMode.flashEnabled)
+    }
+
+    @Test
+    fun targetCameraModeAfterCropReturnsToCameraOnlyForConnectedCameraSource() {
+        val connected = ConnectionStatus.Connected("SIDDHARTHA", "copy_only")
+        assertEquals(
+            CameraMode.CAPTURE,
+            LanClipStateTransitions.targetCameraModeAfterCrop(CropSource.CAMERA, connected),
+        )
+        assertEquals(
+            CameraMode.OFF,
+            LanClipStateTransitions.targetCameraModeAfterCrop(CropSource.GALLERY_SHARE, connected),
+        )
+        assertEquals(
+            CameraMode.OFF,
+            LanClipStateTransitions.targetCameraModeAfterCrop(CropSource.CAMERA, ConnectionStatus.Unpaired),
+        )
     }
 }
