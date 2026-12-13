@@ -125,7 +125,7 @@ fun LanClipScreen(
     onCapture: (ImagePayloadProvider?) -> Unit,
     onToggleCropCamera: (Boolean) -> Unit,
     onToggleCropGallery: (Boolean) -> Unit,
-    onConfirmCrop: (NormalizedCropRect) -> Unit,
+    onConfirmCrop: (NormalizedCropRect, Int) -> Unit,
     onCancelCrop: () -> Unit,
     onQrDecoded: (com.lanclip.app.crypto.PairingQrData) -> Unit,
     onQrInvalid: (String) -> Unit,

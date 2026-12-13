@@ -77,4 +77,76 @@ class CropGeometryTest {
         val degenerate = NormalizedCropRect(1f, 1f, 1f, 1f).toPixelRect(100, 100)
         assertTrue(degenerate.width >= 1 && degenerate.height >= 1)
     }
+
+    @Test
+    fun rotate90ClockwiseFourTimesRestoresOriginalSelection() {
+        val original = NormalizedCropRect(0.1f, 0.0f, 0.3f, 0.2f)
+        val r90 = original.rotate90Clockwise()
+        assertEquals(0.8f, r90.left, 0.0001f)
+        assertEquals(0.1f, r90.top, 0.0001f)
+        assertEquals(1.0f, r90.right, 0.0001f)
+        assertEquals(0.3f, r90.bottom, 0.0001f)
+
+        val r360 = r90.rotate90Clockwise().rotate90Clockwise().rotate90Clockwise()
+        assertEquals(original.left, r360.left, 0.0001f)
+        assertEquals(original.top, r360.top, 0.0001f)
+        assertEquals(original.right, r360.right, 0.0001f)
+        assertEquals(original.bottom, r360.bottom, 0.0001f)
+
+        assertTrue(NormalizedCropRect.FULL.rotate90Clockwise().isFull)
+    }
+
+    @Test
+    fun unrotatePixelCropRectMapsAllQuarterTurnsBackToSourceBounds() {
+        val srcW = 400
+        val srcH = 300
+
+        // Full image rotated 90/270 swaps bounds cleanly back to 400x300
+        val full90 = CropGeometry.unrotatePixelCropRect(
+            rotatedRect = com.lanclip.app.camera.PixelCropRect(0, 0, srcH, srcW),
+            sourceWidth = srcW,
+            sourceHeight = srcH,
+            rotationDegrees = 90,
+        )
+        assertEquals(0, full90.left)
+        assertEquals(0, full90.top)
+        assertEquals(srcW, full90.width)
+        assertEquals(srcH, full90.height)
+
+        // Region at top-right of 90° CW rotated view (x'=200..300, y'=0..100) came from top-left (x=0..100, y=0..100)
+        val sub90 = CropGeometry.unrotatePixelCropRect(
+            rotatedRect = com.lanclip.app.camera.PixelCropRect(200, 0, 100, 100),
+            sourceWidth = srcW,
+            sourceHeight = srcH,
+            rotationDegrees = 90,
+        )
+        assertEquals(0, sub90.left)
+        assertEquals(0, sub90.top)
+        assertEquals(100, sub90.width)
+        assertEquals(100, sub90.height)
+
+        // 180° flips both axes
+        val sub180 = CropGeometry.unrotatePixelCropRect(
+            rotatedRect = com.lanclip.app.camera.PixelCropRect(300, 200, 100, 100),
+            sourceWidth = srcW,
+            sourceHeight = srcH,
+            rotationDegrees = 180,
+        )
+        assertEquals(0, sub180.left)
+        assertEquals(0, sub180.top)
+        assertEquals(100, sub180.width)
+        assertEquals(100, sub180.height)
+
+        // 270° CW maps bottom-left (x'=0..100, y'=300..400) back to top-left (0, 0, 100, 100)
+        val sub270 = CropGeometry.unrotatePixelCropRect(
+            rotatedRect = com.lanclip.app.camera.PixelCropRect(0, 300, 100, 100),
+            sourceWidth = srcW,
+            sourceHeight = srcH,
+            rotationDegrees = 270,
+        )
+        assertEquals(0, sub270.left)
+        assertEquals(0, sub270.top)
+        assertEquals(100, sub270.width)
+        assertEquals(100, sub270.height)
+    }
 }

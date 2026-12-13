@@ -71,29 +71,68 @@ object ImagePayloadEncoder {
     }
 
     /**
-     * Applies [cropRect] (when non-full), composites transparent images onto opaque white to
-     * match the Windows clipboard behavior, and encodes to JPEG honoring [maxImageKb].
-     * Does not recycle [source]; caller owns [source] lifecycle.
+     * Applies [cropRect] (when non-full) and [rotationDegrees] (clockwise 0/90/180/270),
+     * composites transparent images onto opaque white to match the Windows clipboard behavior,
+     * and encodes to JPEG honoring [maxImageKb]. Caller owns [source] lifecycle.
      */
     fun encodeBitmap(
         source: Bitmap,
         maxImageKb: Int? = null,
         cropRect: NormalizedCropRect = NormalizedCropRect.FULL,
+        rotationDegrees: Int = 0,
     ): ImagePayload {
         var cropped: Bitmap? = null
+        var rotated: Bitmap? = null
         var flattened: Bitmap? = null
         try {
-            val working = if (!cropRect.isFull) {
-                val px = cropRect.toPixelRect(source.width, source.height)
-                if (px.left == 0 && px.top == 0 && px.width == source.width && px.height == source.height) {
+            val deg = CropGeometry.normalizeRotationDegrees(rotationDegrees)
+            val (rotW, rotH) = CropGeometry.rotatedDimensions(source.width, source.height, deg)
+
+            val croppedUnrotated = if (!cropRect.isFull) {
+                val pxInRotated = cropRect.toPixelRect(rotW, rotH)
+                val pxInSource = CropGeometry.unrotatePixelCropRect(
+                    rotatedRect = pxInRotated,
+                    sourceWidth = source.width,
+                    sourceHeight = source.height,
+                    rotationDegrees = deg,
+                )
+                if (
+                    pxInSource.left == 0 &&
+                    pxInSource.top == 0 &&
+                    pxInSource.width == source.width &&
+                    pxInSource.height == source.height
+                ) {
                     source
                 } else {
-                    Bitmap.createBitmap(source, px.left, px.top, px.width, px.height).also {
-                        cropped = it
-                    }
+                    Bitmap.createBitmap(
+                        source,
+                        pxInSource.left,
+                        pxInSource.top,
+                        pxInSource.width,
+                        pxInSource.height,
+                    ).also { cropped = it }
                 }
             } else {
                 source
+            }
+
+            val working = if (deg != 0) {
+                val matrix = Matrix().apply { postRotate(deg.toFloat()) }
+                val outBmp = Bitmap.createBitmap(
+                    croppedUnrotated,
+                    0,
+                    0,
+                    croppedUnrotated.width,
+                    croppedUnrotated.height,
+                    matrix,
+                    true,
+                )
+                if (outBmp !== croppedUnrotated) {
+                    rotated = outBmp
+                }
+                outBmp
+            } else {
+                croppedUnrotated
             }
 
             val opaque = if (working.hasAlpha()) {
@@ -150,6 +189,7 @@ object ImagePayloadEncoder {
             return ImagePayload(jpegBytes, FrameCipher.FLAG_JPEG)
         } finally {
             flattened?.takeIf { !it.isRecycled }?.recycle()
+            rotated?.takeIf { !it.isRecycled }?.recycle()
             cropped?.takeIf { !it.isRecycled }?.recycle()
         }
     }

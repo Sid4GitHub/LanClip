@@ -36,6 +36,13 @@ data class NormalizedCropRect(
         )
     }
 
+    fun rotate90Clockwise(): NormalizedCropRect = NormalizedCropRect(
+        left = (1f - bottom).coerceIn(0f, 1f),
+        top = left.coerceIn(0f, 1f),
+        right = (1f - top).coerceIn(0f, 1f),
+        bottom = right.coerceIn(0f, 1f),
+    )
+
     companion object {
         val FULL = NormalizedCropRect(0f, 0f, 1f, 1f)
     }
@@ -63,6 +70,61 @@ enum class CropDragHandle {
 
 object CropGeometry {
     const val MIN_CROP_FRACTION = 0.08f
+
+    fun normalizeRotationDegrees(degrees: Int): Int {
+        val mod = ((degrees % 360) + 360) % 360
+        return when (mod) {
+            90, 180, 270 -> mod
+            else -> 0
+        }
+    }
+
+    fun rotatedDimensions(sourceWidth: Int, sourceHeight: Int, rotationDegrees: Int): Pair<Int, Int> {
+        val w = sourceWidth.coerceAtLeast(1)
+        val h = sourceHeight.coerceAtLeast(1)
+        return if (normalizeRotationDegrees(rotationDegrees) % 180 != 0) {
+            h to w
+        } else {
+            w to h
+        }
+    }
+
+    fun unrotatePixelCropRect(
+        rotatedRect: PixelCropRect,
+        sourceWidth: Int,
+        sourceHeight: Int,
+        rotationDegrees: Int,
+    ): PixelCropRect {
+        val w = sourceWidth.coerceAtLeast(1)
+        val h = sourceHeight.coerceAtLeast(1)
+        val deg = normalizeRotationDegrees(rotationDegrees)
+        val raw = when (deg) {
+            90 -> PixelCropRect(
+                left = rotatedRect.top,
+                top = h - (rotatedRect.left + rotatedRect.width),
+                width = rotatedRect.height,
+                height = rotatedRect.width,
+            )
+            180 -> PixelCropRect(
+                left = w - (rotatedRect.left + rotatedRect.width),
+                top = h - (rotatedRect.top + rotatedRect.height),
+                width = rotatedRect.width,
+                height = rotatedRect.height,
+            )
+            270 -> PixelCropRect(
+                left = w - (rotatedRect.top + rotatedRect.height),
+                top = rotatedRect.left,
+                width = rotatedRect.height,
+                height = rotatedRect.width,
+            )
+            else -> rotatedRect
+        }
+        val clampedLeft = raw.left.coerceIn(0, w - 1)
+        val clampedTop = raw.top.coerceIn(0, h - 1)
+        val clampedW = raw.width.coerceIn(1, w - clampedLeft)
+        val clampedH = raw.height.coerceIn(1, h - clampedTop)
+        return PixelCropRect(clampedLeft, clampedTop, clampedW, clampedH)
+    }
 
     fun applyDrag(
         rect: NormalizedCropRect,
