@@ -2,12 +2,12 @@ package com.lanclip.app.ui
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.RotateRight
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.RestartAlt
@@ -35,6 +36,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -47,10 +49,14 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import com.lanclip.app.camera.CropDragHandle
 import com.lanclip.app.camera.CropGeometry
@@ -58,19 +64,27 @@ import com.lanclip.app.camera.NormalizedCropRect
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 @Composable
 fun CropImageScreen(
     pendingCrop: PendingCropState,
     isSending: Boolean,
     feedbackMessage: String?,
-    onConfirmCrop: (NormalizedCropRect) -> Unit,
+    onConfirmCrop: (NormalizedCropRect, Int) -> Unit,
     onCancelCrop: () -> Unit,
 ) {
     BackHandler(enabled = !isSending, onBack = onCancelCrop)
 
     var cropRect by remember(pendingCrop.id) { mutableStateOf(NormalizedCropRect.FULL) }
+    var rotationDegrees by remember(pendingCrop.id) { mutableIntStateOf(0) }
     val imageBitmap = remember(pendingCrop.id) { pendingCrop.bitmap.asImageBitmap() }
+    val (effWidth, effHeight) = CropGeometry.rotatedDimensions(
+        imageBitmap.width,
+        imageBitmap.height,
+        rotationDegrees,
+    )
+    val canReset = !cropRect.isFull || rotationDegrees != 0
 
     val density = LocalDensity.current
     val cornerHitRadiusPx = with(density) { 30.dp.toPx() }
@@ -114,24 +128,27 @@ fun CropImageScreen(
             }
 
             TextButton(
-                onClick = { cropRect = NormalizedCropRect.FULL },
-                enabled = !isSending && !cropRect.isFull,
+                onClick = {
+                    cropRect = NormalizedCropRect.FULL
+                    rotationDegrees = 0
+                },
+                enabled = !isSending && canReset,
             ) {
                 Icon(
                     imageVector = Icons.Rounded.RestartAlt,
                     contentDescription = null,
                     modifier = Modifier.size(18.dp),
-                    tint = if (!cropRect.isFull && !isSending) Color(0xFF2DD4BF) else Color(0xFF64748B),
+                    tint = if (canReset && !isSending) Color(0xFF2DD4BF) else Color(0xFF64748B),
                 )
                 Spacer(modifier = Modifier.width(4.dp))
                 Text(
                     text = "Reset",
-                    color = if (!cropRect.isFull && !isSending) Color(0xFF2DD4BF) else Color(0xFF64748B),
+                    color = if (canReset && !isSending) Color(0xFF2DD4BF) else Color(0xFF64748B),
                 )
             }
         }
 
-        // Interactive Crop Canvas
+        // Interactive Rotated Image & Crop Canvas
         BoxWithConstraints(
             modifier = Modifier
                 .weight(1f)
@@ -142,16 +159,14 @@ fun CropImageScreen(
             val fittedImageRect = computeFittedImageRect(
                 containerWidth = constraints.maxWidth.toFloat(),
                 containerHeight = constraints.maxHeight.toFloat(),
-                bitmapWidth = imageBitmap.width.toFloat(),
-                bitmapHeight = imageBitmap.height.toFloat(),
+                bitmapWidth = effWidth.toFloat(),
+                bitmapHeight = effHeight.toFloat(),
             )
 
-            Image(
-                bitmap = imageBitmap,
-                contentDescription = "Captured image preview",
-                contentScale = ContentScale.Fit,
+            Canvas(
                 modifier = Modifier
                     .fillMaxSize()
+                    .semantics { contentDescription = "Captured image preview" }
                     .pointerInput(pendingCrop.id, fittedImageRect, isSending) {
                         if (isSending || fittedImageRect.width <= 1f || fittedImageRect.height <= 1f) {
                             return@pointerInput
@@ -184,10 +199,30 @@ fun CropImageScreen(
                             },
                         )
                     },
-            )
-
-            Canvas(modifier = Modifier.fillMaxSize()) {
+            ) {
                 if (fittedImageRect.width <= 1f || fittedImageRect.height <= 1f) return@Canvas
+
+                // Zero-copy rotated image preview aligned 1:1 with fittedImageRect
+                withTransform({
+                    rotate(
+                        degrees = rotationDegrees.toFloat(),
+                        pivot = fittedImageRect.center,
+                    )
+                }) {
+                    val drawW = if (rotationDegrees % 180 != 0) fittedImageRect.height else fittedImageRect.width
+                    val drawH = if (rotationDegrees % 180 != 0) fittedImageRect.width else fittedImageRect.height
+                    drawImage(
+                        image = imageBitmap,
+                        dstOffset = IntOffset(
+                            (fittedImageRect.center.x - drawW / 2f).roundToInt(),
+                            (fittedImageRect.center.y - drawH / 2f).roundToInt(),
+                        ),
+                        dstSize = IntSize(
+                            drawW.roundToInt().coerceAtLeast(1),
+                            drawH.roundToInt().coerceAtLeast(1),
+                        ),
+                    )
+                }
 
                 val cLeft = fittedImageRect.left + cropRect.left * fittedImageRect.width
                 val cTop = fittedImageRect.top + cropRect.top * fittedImageRect.height
@@ -273,7 +308,7 @@ fun CropImageScreen(
             }
         }
 
-        // Bottom controls: feedback + Cancel / Send to PC
+        // Bottom controls: dimension readout + Rotate 90° + Cancel / Send to PC
         Column(
             modifier = Modifier.fillMaxWidth(),
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -285,14 +320,48 @@ fun CropImageScreen(
                     style = MaterialTheme.typography.bodySmall,
                     modifier = Modifier.padding(bottom = 8.dp),
                 )
-            } else {
-                val pxRect = cropRect.toPixelRect(pendingCrop.bitmap.width, pendingCrop.bitmap.height)
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 12.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                val pxRect = cropRect.toPixelRect(effWidth, effHeight)
                 Text(
-                    text = "Drag corners or box • ${pxRect.width} × ${pxRect.height} px",
+                    text = "${pxRect.width} × ${pxRect.height} px • ${rotationDegrees}°",
                     color = Color(0xFF94A3B8),
                     style = MaterialTheme.typography.bodySmall,
-                    modifier = Modifier.padding(bottom = 10.dp),
                 )
+
+                FilledTonalButton(
+                    onClick = {
+                        rotationDegrees = (rotationDegrees + 90) % 360
+                        cropRect = cropRect.rotate90Clockwise()
+                    },
+                    enabled = !isSending,
+                    shape = RoundedCornerShape(20.dp),
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = Color(0xFF1E293B),
+                        contentColor = Color(0xFF5EEAD4),
+                    ),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                    modifier = Modifier.height(38.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.RotateRight,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "Rotate 90°",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
             }
 
             Row(
@@ -322,7 +391,7 @@ fun CropImageScreen(
                 }
 
                 Button(
-                    onClick = { onConfirmCrop(cropRect) },
+                    onClick = { onConfirmCrop(cropRect, rotationDegrees) },
                     enabled = !isSending,
                     shape = RoundedCornerShape(28.dp),
                     colors = ButtonDefaults.buttonColors(

@@ -417,7 +417,7 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun confirmCrop(cropRect: NormalizedCropRect) {
+    fun confirmCrop(cropRect: NormalizedCropRect, rotationDegrees: Int = 0) {
         val currentState = _uiState.value
         val crop = currentState.pendingCrop ?: return
         if (currentState.isCapturing) return
@@ -437,6 +437,7 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
                         source = crop.bitmap,
                         maxImageKb = targetMaxKb,
                         cropRect = cropRect,
+                        rotationDegrees = rotationDegrees,
                     )
                 }
                 val summaryNoun = if (crop.source == CropSource.CAMERA) "snap" else "shared photo"
