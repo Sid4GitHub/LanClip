@@ -1,6 +1,7 @@
 package com.lanclip.app.crypto
 
 import android.content.Context
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
@@ -14,6 +15,11 @@ import java.util.Arrays
 import java.util.Base64
 
 private val Context.lanClipDataStore by preferencesDataStore(name = "lanclip_session")
+
+data class CropPreferences(
+    val cropAfterCameraCapture: Boolean = false,
+    val cropAfterGalleryShare: Boolean = false,
+)
 
 data class PairedSession(
     val host: String,
@@ -37,6 +43,8 @@ class SessionStore(context: Context) {
 
     companion object {
         private val KEY_SESSION_BLOB = stringPreferencesKey("encrypted_session_v1")
+        private val KEY_CROP_AFTER_CAMERA_CAPTURE = booleanPreferencesKey("crop_after_camera_capture")
+        private val KEY_CROP_AFTER_GALLERY_SHARE = booleanPreferencesKey("crop_after_gallery_share")
     }
 
     val sessionFlow: Flow<PairedSession?> = appContext.lanClipDataStore.data.map { prefs ->
@@ -44,7 +52,26 @@ class SessionStore(context: Context) {
         decodeSealedSession(sealed)
     }
 
+    val cropPreferencesFlow: Flow<CropPreferences> = appContext.lanClipDataStore.data.map { prefs ->
+        CropPreferences(
+            cropAfterCameraCapture = prefs[KEY_CROP_AFTER_CAMERA_CAPTURE] ?: false,
+            cropAfterGalleryShare = prefs[KEY_CROP_AFTER_GALLERY_SHARE] ?: false,
+        )
+    }
+
     suspend fun getSession(): PairedSession? = sessionFlow.first()
+
+    suspend fun setCropAfterCameraCapture(enabled: Boolean) {
+        appContext.lanClipDataStore.edit { prefs ->
+            prefs[KEY_CROP_AFTER_CAMERA_CAPTURE] = enabled
+        }
+    }
+
+    suspend fun setCropAfterGalleryShare(enabled: Boolean) {
+        appContext.lanClipDataStore.edit { prefs ->
+            prefs[KEY_CROP_AFTER_GALLERY_SHARE] = enabled
+        }
+    }
 
     suspend fun saveSession(session: PairedSession) {
         seqMutex.withLock {

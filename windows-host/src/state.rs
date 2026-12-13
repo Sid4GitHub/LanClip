@@ -127,11 +127,14 @@ pub trait MacResolver: Send + Sync {
     fn resolve_peer_mac(&self, peer_ip: Ipv4Addr, host_ip: Ipv4Addr) -> Option<[u8; 6]>;
 }
 
+use crate::persistence::HostPrefs;
+
 pub struct AppState {
     pub mode: OperatingMode,
     pub pairing: PairingState,
     pub notifications_enabled: bool,
     pub max_image_kb: Option<u32>,
+    pub save_to_documents: bool,
     pub host_name: String,
     pub bound_ip: Ipv4Addr,
     pub netmask: Ipv4Addr,
@@ -141,6 +144,14 @@ pub struct AppState {
 }
 
 impl AppState {
+    pub fn prefs(&self) -> HostPrefs {
+        HostPrefs {
+            notifications_enabled: self.notifications_enabled,
+            max_image_kb: self.max_image_kb,
+            save_to_documents: self.save_to_documents,
+        }
+    }
+
     pub fn send_ui(&self, cmd: UiCommand) {
         if let Some(tx) = &self.ui_tx {
             let _ = tx.send(cmd);

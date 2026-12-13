@@ -27,6 +27,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -55,9 +56,12 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
@@ -81,6 +85,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -94,6 +99,7 @@ import androidx.lifecycle.Observer
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.lanclip.app.camera.CameraXImagePayloadProvider
 import com.lanclip.app.camera.ImagePayloadProvider
+import com.lanclip.app.camera.NormalizedCropRect
 import com.lanclip.app.qr.QrPairingAnalyzer
 import java.util.Locale
 import java.util.concurrent.Executors
@@ -113,6 +119,10 @@ fun LanClipScreen(
     onCameraInteraction: () -> Unit,
     onToggleFlash: () -> Unit,
     onCapture: (ImagePayloadProvider?) -> Unit,
+    onToggleCropCamera: (Boolean) -> Unit,
+    onToggleCropGallery: (Boolean) -> Unit,
+    onConfirmCrop: (NormalizedCropRect) -> Unit,
+    onCancelCrop: () -> Unit,
     onQrDecoded: (com.lanclip.app.crypto.PairingQrData) -> Unit,
     onQrInvalid: (String) -> Unit,
     onRefreshStatus: () -> Unit,
@@ -126,13 +136,24 @@ fun LanClipScreen(
         }
     }
 
-    if (uiState.cameraMode == CameraMode.OFF || !hasCameraPermission) {
+    val pendingCrop = uiState.pendingCrop
+    if (pendingCrop != null) {
+        CropImageScreen(
+            pendingCrop = pendingCrop,
+            isSending = uiState.isCapturing,
+            feedbackMessage = uiState.feedbackMessage,
+            onConfirmCrop = onConfirmCrop,
+            onCancelCrop = onCancelCrop,
+        )
+    } else if (uiState.cameraMode == CameraMode.OFF || !hasCameraPermission) {
         StandbyHomeContent(
             uiState = uiState,
             hasCameraPermission = hasCameraPermission,
             permissionDenied = permissionDenied,
             onOpenCamera = onOpenCamera,
             onOpenQrScan = onOpenQrScan,
+            onToggleCropCamera = onToggleCropCamera,
+            onToggleCropGallery = onToggleCropGallery,
             onRefreshStatus = onRefreshStatus,
             onUnpair = onUnpair,
         )
@@ -159,6 +180,8 @@ private fun StandbyHomeContent(
     permissionDenied: Boolean,
     onOpenCamera: () -> Unit,
     onOpenQrScan: () -> Unit,
+    onToggleCropCamera: (Boolean) -> Unit,
+    onToggleCropGallery: (Boolean) -> Unit,
     onRefreshStatus: () -> Unit,
     onUnpair: () -> Unit,
 ) {
@@ -389,12 +412,63 @@ private fun StandbyHomeContent(
             }
         }
 
-        // Bottom thumb-zone dock
+        // Bottom thumb-zone dock + crop options
         Column(
             modifier = Modifier.fillMaxWidth(),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            FeedbackBanner(message = uiState.feedbackMessage)
+            if (uiState.isProcessingSharedImage) {
+                Surface(
+                    color = Color(0xFF0F172A),
+                    shape = RoundedCornerShape(20.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = Color(0xFF2DD4BF),
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Text(
+                            text = "Sending shared image...",
+                            color = Color.White,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(10.dp))
+            } else {
+                FeedbackBanner(message = uiState.feedbackMessage)
+                if (uiState.feedbackMessage != null) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                }
+            }
+
+            Surface(
+                color = Color(0xFF111827),
+                shape = RoundedCornerShape(20.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.dp, Color(0xFF1E293B), RoundedCornerShape(20.dp)),
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)) {
+                    CropOptionCheckboxRow(
+                        checked = uiState.cropAfterCameraCapture,
+                        title = "Crop after camera capture",
+                        onCheckedChange = onToggleCropCamera,
+                    )
+                    HorizontalDivider(color = Color(0xFF1E293B), thickness = 1.dp)
+                    CropOptionCheckboxRow(
+                        checked = uiState.cropAfterGalleryShare,
+                        title = "Crop shared image from gallery",
+                        onCheckedChange = onToggleCropGallery,
+                    )
+                }
+            }
 
             Spacer(modifier = Modifier.height(14.dp))
 
@@ -1009,6 +1083,39 @@ private fun ActiveCameraContent(
                 Spacer(modifier = Modifier.height(10.dp))
             }
         }
+    }
+}
+
+@Composable
+private fun CropOptionCheckboxRow(
+    checked: Boolean,
+    title: String,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(role = Role.Checkbox) { onCheckedChange(!checked) }
+            .padding(horizontal = 6.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Checkbox(
+            checked = checked,
+            onCheckedChange = null,
+            colors = CheckboxDefaults.colors(
+                checkedColor = Color(0xFF14B8A6),
+                uncheckedColor = Color(0xFF64748B),
+                checkmarkColor = Color(0xFF042F2E),
+            ),
+        )
+        Spacer(modifier = Modifier.width(8.dp))
+        Text(
+            text = title,
+            color = Color(0xFFE2E8F0),
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.Medium,
+        )
     }
 }
 

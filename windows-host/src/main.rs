@@ -193,6 +193,7 @@ fn main() -> Result<()> {
         pairing,
         notifications_enabled: prefs.notifications_enabled,
         max_image_kb: prefs.max_image_kb,
+        save_to_documents: prefs.save_to_documents,
         host_name: computer_name(),
         bound_ip: adapter.ip,
         netmask: adapter.netmask,

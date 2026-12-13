@@ -1,5 +1,6 @@
 package com.lanclip.app.camera
 
+import android.graphics.Bitmap
 import java.util.Arrays
 
 class ImagePayload(
@@ -12,9 +13,10 @@ class ImagePayload(
 }
 
 /**
- * Abstracts ephemeral in-memory image capture so alternative sources (e.g. a future
- * scoped picker) can be introduced without touching cryptography or LAN transport.
+ * Abstracts ephemeral in-memory image capture so both fast direct encoding and
+ * in-memory crop editing work without touching cryptography or LAN transport.
  */
 interface ImagePayloadProvider {
     suspend fun captureImage(maxImageKb: Int? = null): ImagePayload
+    suspend fun captureBitmapForCrop(): Bitmap
 }

@@ -1,21 +1,26 @@
-use std::io::Cursor;
+use std::fs::OpenOptions;
+use std::io::{Cursor, Write};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use image::{DynamicImage, GenericImageView, ImageFormat, ImageReader, Limits};
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
 use windows::Win32::Graphics::Gdi::{BITMAPINFOHEADER, BI_RGB};
+use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Ole::CF_DIB;
+use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
     KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
+use windows::Win32::UI::Shell::{FOLDERID_Documents, SHGetKnownFolderPath, KF_FLAG_CREATE};
 
 use crate::error::AppError;
 
@@ -48,20 +53,22 @@ fn apply_image_size_budget(
     mut dyn_img: DynamicImage,
     encoded_bytes_len: usize,
     max_image_kb: Option<u32>,
-) -> DynamicImage {
+) -> (DynamicImage, bool) {
     let Some(target_kb) = clamp_image_kb(max_image_kb) else {
-        return dyn_img;
+        return (dyn_img, false);
     };
     let max_bytes = (target_kb as usize) * 1024;
     let target_edge = target_max_edge_for_kb(target_kb);
     let (w, h) = dyn_img.dimensions();
 
     if encoded_bytes_len <= max_bytes && w.max(h) <= target_edge {
-        return dyn_img;
+        return (dyn_img, false);
     }
 
+    let mut was_resized = false;
     if w.max(h) > target_edge {
         dyn_img = dyn_img.resize(target_edge, target_edge, FilterType::Triangle);
+        was_resized = true;
     }
 
     // If re-encoding still exceeds target_kb (e.g. slider was lowered on PC after capture),
@@ -72,9 +79,85 @@ fn apply_image_size_budget(
         let bounded_next = next_edge.clamp(MIN_RESIZE_EDGE, edge - 1);
         dyn_img = dyn_img.resize(bounded_next, bounded_next, FilterType::Triangle);
         edge = dyn_img.dimensions().0.max(dyn_img.dimensions().1);
+        was_resized = true;
     }
 
-    dyn_img
+    (dyn_img, was_resized)
+}
+
+pub fn documents_lanclip_dir() -> Result<PathBuf> {
+    unsafe {
+        if let Ok(pwstr) = SHGetKnownFolderPath(&FOLDERID_Documents, KF_FLAG_CREATE, None) {
+            let resolved = pwstr.to_string().ok();
+            CoTaskMemFree(Some(pwstr.0 as *const _));
+            if let Some(docs_path) = resolved {
+                if !docs_path.is_empty() {
+                    return Ok(PathBuf::from(docs_path).join("LanClip"));
+                }
+            }
+        }
+    }
+    let profile = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .ok_or_else(|| anyhow!("USERPROFILE environment variable is not set"))?;
+    Ok(profile.join("Documents").join("LanClip"))
+}
+
+fn local_timestamp_stem() -> String {
+    let st = unsafe { GetLocalTime() };
+    format!(
+        "LanClip_{:04}{:02}{:02}_{:02}{:02}{:02}_{:03}",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds
+    )
+}
+
+pub fn save_validated_image_to_dir(
+    dir: &Path,
+    encoded: &[u8],
+    format: ImageFormat,
+    sized: &DynamicImage,
+    was_resized: bool,
+) -> Result<PathBuf> {
+    std::fs::create_dir_all(dir)
+        .with_context(|| format!("Failed to create directory {}", dir.display()))?;
+
+    let (ext, bytes_to_write): (&str, Vec<u8>) = if !was_resized {
+        let ext = match format {
+            ImageFormat::WebP => "webp",
+            _ => "jpg",
+        };
+        (ext, encoded.to_vec())
+    } else {
+        let rgb = sized.to_rgb8();
+        let mut out = Vec::with_capacity(64 * 1024);
+        let mut enc = JpegEncoder::new_with_quality(&mut out, 88);
+        enc.encode_image(&rgb)
+            .map_err(|e| anyhow!("JPEG encode for file save failed: {e}"))?;
+        ("jpg", out)
+    };
+
+    let stem = local_timestamp_stem();
+    for suffix in 0u32..1000u32 {
+        let filename = if suffix == 0 {
+            format!("{stem}.{ext}")
+        } else {
+            format!("{stem}_{suffix}.{ext}")
+        };
+        let path = dir.join(filename);
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut file) => {
+                file.write_all(&bytes_to_write)
+                    .with_context(|| format!("Failed to write {}", path.display()))?;
+                return Ok(path);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(err).with_context(|| format!("Failed to create {}", path.display()));
+            }
+        }
+    }
+
+    Err(anyhow!("Could not allocate unique filename in {}", dir.display()))
 }
 
 struct ClipboardGuard;
@@ -88,13 +171,14 @@ impl Drop for ClipboardGuard {
 }
 
 /// Decodes JPEG or WebP bytes under strict memory/dimension limits, optionally enforces the
-/// configured max image size budget, composites alpha onto opaque white (#FFFFFF), and builds
-/// a bottom-up Win32 CF_DIB buffer (40B BITMAPINFOHEADER + BGR rows).
-pub fn decode_to_dib_bytes(
+/// configured max image size budget, optionally saves to Documents\LanClip, composites alpha onto
+/// opaque white (#FFFFFF), and builds a bottom-up Win32 CF_DIB buffer.
+pub fn decode_and_process_image(
     encoded: &[u8],
     format: ImageFormat,
     max_image_kb: Option<u32>,
-) -> Result<Vec<u8>, AppError> {
+    save_to_documents: bool,
+) -> Result<(Vec<u8>, Option<PathBuf>), AppError> {
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_IMAGE_DIM);
     limits.max_image_height = Some(MAX_IMAGE_DIM);
@@ -106,7 +190,21 @@ pub fn decode_to_dib_bytes(
         .decode()
         .map_err(|e| AppError::InvalidImage(format!("Image decode failed: {e}")))?;
 
-    let sized = apply_image_size_budget(dyn_img, encoded.len(), max_image_kb);
+    let (sized, was_resized) = apply_image_size_budget(dyn_img, encoded.len(), max_image_kb);
+    let saved_path = if save_to_documents {
+        match documents_lanclip_dir()
+            .and_then(|dir| save_validated_image_to_dir(&dir, encoded, format, &sized, was_resized))
+        {
+            Ok(path) => Some(path),
+            Err(err) => {
+                tracing::warn!(error = %err, "Failed to save image to Documents\\LanClip");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let rgba = sized.to_rgba8();
     let (width, height) = rgba.dimensions();
     if width == 0 || height == 0 || width > MAX_IMAGE_DIM || height > MAX_IMAGE_DIM {
@@ -179,7 +277,16 @@ pub fn decode_to_dib_bytes(
         }
     }
 
-    Ok(dib)
+    Ok((dib, saved_path))
+}
+
+#[allow(dead_code)]
+pub fn decode_to_dib_bytes(
+    encoded: &[u8],
+    format: ImageFormat,
+    max_image_kb: Option<u32>,
+) -> Result<Vec<u8>, AppError> {
+    decode_and_process_image(encoded, format, max_image_kb, false).map(|(dib, _)| dib)
 }
 
 pub fn write_dib_to_clipboard(dib_bytes: &[u8]) -> Result<()> {
@@ -343,5 +450,31 @@ mod tests {
         let h = i32::from_le_bytes(dib_50kb[8..12].try_into().unwrap());
         assert!(w <= 720 && h <= 720);
         assert!(dib_50kb.len() < dib_orig.len() / 4);
+    }
+
+    #[test]
+    fn saves_unique_image_files_into_target_directory() {
+        let dir = std::env::temp_dir().join(format!(
+            "lanclip_save_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let img: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_pixel(16, 16, Rgba([10, 20, 30, 255]));
+        let dyn_img = DynamicImage::ImageRgba8(img);
+        let mut jpg_buf = Vec::new();
+        dyn_img
+            .to_rgb8()
+            .write_to(&mut Cursor::new(&mut jpg_buf), ImageFormat::Jpeg)
+            .unwrap();
+
+        let p1 = save_validated_image_to_dir(&dir, &jpg_buf, ImageFormat::Jpeg, &dyn_img, false).unwrap();
+        let p2 = save_validated_image_to_dir(&dir, &jpg_buf, ImageFormat::Jpeg, &dyn_img, true).unwrap();
+        assert_ne!(p1, p2);
+        assert!(p1.exists() && p2.exists());
+        assert_eq!(p1.extension().and_then(|e| e.to_str()), Some("jpg"));
+        assert_eq!(p2.extension().and_then(|e| e.to_str()), Some("jpg"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
