@@ -126,6 +126,7 @@ class MainActivity : ComponentActivity() {
                     onQrInvalid = viewModel::onQrInvalid,
                     onRefreshStatus = viewModel::refreshConnectionStatus,
                     onUnpair = viewModel::unpairDevice,
+                    captureExecutor = viewModel.captureExecutor,
                 )
             }
         }
