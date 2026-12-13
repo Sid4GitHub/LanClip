@@ -146,7 +146,7 @@ pub fn show_size_slider_popup(
     });
     let state_ptr = Box::into_raw(state);
 
-    let hwnd = unsafe {
+    let hwnd = match unsafe {
         CreateWindowExW(
             ex_style,
             class_name,
@@ -160,7 +160,18 @@ pub fn show_size_slider_popup(
             None,
             hinstance,
             Some(state_ptr as *const _),
-        )?
+        )
+    } {
+        Ok(hwnd) => hwnd,
+        Err(err) => {
+            unsafe {
+                let boxed = Box::from_raw(state_ptr);
+                let _ = DeleteObject(boxed.bg_brush);
+                let _ = DeleteObject(boxed.title_font);
+                let _ = DeleteObject(boxed.body_font);
+            }
+            return Err(err.into());
+        }
     };
 
     unsafe {

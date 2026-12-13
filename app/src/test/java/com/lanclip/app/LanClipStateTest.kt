@@ -5,10 +5,13 @@ import com.lanclip.app.ui.ConnectionStatus
 import com.lanclip.app.ui.CropSource
 import com.lanclip.app.ui.LanClipStateTransitions
 import com.lanclip.app.ui.LanClipUiState
+import com.lanclip.app.ui.computeThreeByFourFramePx
+import com.lanclip.app.ui.isThreeByFourViewport
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class LanClipStateTest {
@@ -77,5 +80,25 @@ class LanClipStateTest {
             CameraMode.OFF,
             LanClipStateTransitions.cameraModeAfterCropCancel(CropSource.CAMERA, ConnectionStatus.Unpaired),
         )
+    }
+
+    @Test
+    fun threeByFourViewfinderFitsWithinTallAndCompactBounds() {
+        val (s23W, s23H) = computeThreeByFourFramePx(1080, 1600)
+        assertEquals(1080, s23W)
+        assertEquals(1440, s23H)
+
+        val (compactW, compactH) = computeThreeByFourFramePx(1080, 1200)
+        assertEquals(900, compactW)
+        assertEquals(1200, compactH)
+    }
+
+    @Test
+    fun threeByFourViewportValidationRejectsStaleOrZeroBounds() {
+        assertTrue(isThreeByFourViewport(1080, 1440))
+        assertTrue(isThreeByFourViewport(900, 1200))
+        assertFalse(isThreeByFourViewport(0, 0))
+        assertFalse(isThreeByFourViewport(1080, 2100))
+        assertFalse(isThreeByFourViewport(1440, 1080))
     }
 }

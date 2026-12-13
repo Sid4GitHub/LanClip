@@ -18,6 +18,7 @@ import com.lanclip.app.network.ImageSendResult
 import com.lanclip.app.network.LanClipClient
 import com.lanclip.app.network.PingResult
 import com.lanclip.app.network.WifiNetworkMonitor
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -30,6 +31,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.time.Duration.Companion.milliseconds
 
 enum class CameraMode {
     OFF,
@@ -121,6 +123,8 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
     private var feedbackJob: Job? = null
     private var refreshJob: Job? = null
     private var shareJob: Job? = null
+    private var captureJob: Job? = null
+    private var pairingJob: Job? = null
     private var nextCropId: Long = 1L
 
     init {
@@ -143,11 +147,12 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
     }
 
     override fun onCleared() {
-        super.onCleared()
         idleCloseJob?.cancel()
         feedbackJob?.cancel()
         refreshJob?.cancel()
         shareJob?.cancel()
+        captureJob?.cancel()
+        pairingJob?.cancel()
         _uiState.update { it.copy(pendingCrop = null) }
         wifiMonitor.stop()
         client.shutdown()
@@ -288,8 +293,9 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
     fun onQrDecoded(qrData: PairingQrData) {
         idleCloseJob?.cancel()
         idleCloseJob = null
+        pairingJob?.cancel()
 
-        viewModelScope.launch {
+        pairingJob = viewModelScope.launch {
             val wifi = wifiMonitor.currentWifiNetwork()
             if (wifi == null) {
                 _uiState.update {
@@ -354,7 +360,8 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
         val snapshot = _uiState.value
         if (provider == null || snapshot.isCapturing || snapshot.pendingCrop != null) return
 
-        viewModelScope.launch {
+        captureJob?.cancel()
+        captureJob = viewModelScope.launch {
             val wifi = wifiMonitor.currentWifiNetwork()
             if (wifi == null) {
                 showFeedback("Check Wi-Fi connection")
@@ -403,6 +410,7 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
                     summaryNoun = "snap",
                 )
             } catch (e: Exception) {
+                if (e is CancellationException) throw e
                 _uiState.update {
                     it.copy(feedbackMessage = "Capture error: ${e.message ?: "Failed"}")
                 }
@@ -422,7 +430,8 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
         val crop = currentState.pendingCrop ?: return
         if (currentState.isCapturing) return
 
-        viewModelScope.launch {
+        captureJob?.cancel()
+        captureJob = viewModelScope.launch {
             val wifi = wifiMonitor.currentWifiNetwork()
             if (wifi == null) {
                 showFeedback("Check Wi-Fi connection")
@@ -448,6 +457,7 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
                     cropSourceForReturn = crop.source,
                 )
             } catch (e: Exception) {
+                if (e is CancellationException) throw e
                 _uiState.update {
                     it.copy(feedbackMessage = "Crop error: ${e.message ?: "Failed"}")
                 }
@@ -472,7 +482,7 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
             state.copy(
                 pendingCrop = null,
                 cameraMode = nextMode,
-                flashEnabled = if (nextMode == CameraMode.OFF) false else state.flashEnabled,
+                flashEnabled = nextMode != CameraMode.OFF && state.flashEnabled,
             )
         }
         val st = _uiState.value
@@ -483,12 +493,14 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
 
     fun handleSharedImage(uri: Uri) {
         shareJob?.cancel()
+        captureJob?.cancel()
         shareJob = viewModelScope.launch {
             idleCloseJob?.cancel()
             idleCloseJob = null
             _uiState.update {
                 it.copy(
                     isProcessingSharedImage = true,
+                    isCapturing = false,
                     pendingCrop = null,
                     cameraMode = CameraMode.OFF,
                     flashEnabled = false,
@@ -510,7 +522,7 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
                 existingSession.wipeInMemory()
 
                 val wifi = wifiMonitor.currentWifiNetwork()
-                    ?: withTimeoutOrNull(WIFI_COLD_START_WAIT_MS) {
+                    ?: withTimeoutOrNull(WIFI_COLD_START_WAIT_MS.milliseconds) {
                         wifiMonitor.wifiNetwork.filterNotNull().first()
                     }
                 if (wifi == null) {
@@ -570,6 +582,7 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
                     summaryNoun = "shared photo",
                 )
             } catch (e: Exception) {
+                if (e is CancellationException) throw e
                 _uiState.update {
                     it.copy(feedbackMessage = "Share error: ${e.message ?: "Failed"}")
                 }
@@ -673,11 +686,15 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun unpairDevice() {
+        idleCloseJob?.cancel()
+        idleCloseJob = null
+        shareJob?.cancel()
+        shareJob = null
+        captureJob?.cancel()
+        captureJob = null
+        pairingJob?.cancel()
+        pairingJob = null
         viewModelScope.launch {
-            idleCloseJob?.cancel()
-            idleCloseJob = null
-            shareJob?.cancel()
-            shareJob = null
             sessionStore.clearSession()
             _uiState.update {
                 it.copy(
@@ -685,6 +702,7 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
                     cameraMode = CameraMode.OFF,
                     flashEnabled = false,
                     pendingCrop = null,
+                    isCapturing = false,
                     isProcessingSharedImage = false,
                     lastCaptureSummary = null,
                     feedbackMessage = "Session keys wiped",

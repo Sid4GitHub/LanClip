@@ -28,7 +28,8 @@ use crate::state::clamp_image_kb;
 
 const MAX_IMAGE_DIM: u32 = 4096;
 const MIN_RESIZE_EDGE: u32 = 320;
-const MAX_DECODE_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
+// 4096x4096 RGBA alone is 64 MiB; 128 MiB leaves clean headroom for decoder scratch buffers.
+const MAX_DECODE_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
 const CLIPBOARD_OPEN_ATTEMPTS: usize = 5;
 const CLIPBOARD_RETRY_DELAY: Duration = Duration::from_millis(10);
 const PASTE_SETTLE_DELAY: Duration = Duration::from_millis(60);

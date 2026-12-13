@@ -149,4 +149,54 @@ class CropGeometryTest {
         assertEquals(100, sub270.width)
         assertEquals(100, sub270.height)
     }
+
+    @Test
+    fun rotate90CounterClockwiseInvertsClockwise() {
+        val original = NormalizedCropRect(0.15f, 0.25f, 0.55f, 0.70f)
+        val ccw = original.rotate90CounterClockwise()
+        val roundtrip = ccw.rotate90Clockwise()
+        assertEquals(original.left, roundtrip.left, 0.0001f)
+        assertEquals(original.top, roundtrip.top, 0.0001f)
+        assertEquals(original.right, roundtrip.right, 0.0001f)
+        assertEquals(original.bottom, roundtrip.bottom, 0.0001f)
+
+        val fourCcw = ccw.rotate90CounterClockwise().rotate90CounterClockwise().rotate90CounterClockwise()
+        assertEquals(original.left, fourCcw.left, 0.0001f)
+        assertEquals(original.top, fourCcw.top, 0.0001f)
+        assertEquals(original.right, fourCcw.right, 0.0001f)
+        assertEquals(original.bottom, fourCcw.bottom, 0.0001f)
+    }
+
+    @Test
+    fun normalizeCapturedCropRectScalesAndSkipsFullFrame() {
+        // Full-frame cropRect needs no extra bitmap copy
+        val full = CropGeometry.normalizeCapturedCropRect(
+            cropLeft = 0,
+            cropTop = 0,
+            cropRight = 4080,
+            cropBottom = 3060,
+            proxyWidth = 4080,
+            proxyHeight = 3060,
+            targetWidth = 2040,
+            targetHeight = 1530,
+        )
+        assertEquals(null, full)
+
+        // Centered tall-phone ViewPort crop (trims vertical rows on landscape 4080x3060 sensor)
+        val trimmed = CropGeometry.normalizeCapturedCropRect(
+            cropLeft = 0,
+            cropTop = 612,
+            cropRight = 4080,
+            cropBottom = 2448,
+            proxyWidth = 4080,
+            proxyHeight = 3060,
+            targetWidth = 2040,
+            targetHeight = 1530,
+        )
+        assertTrue(trimmed != null)
+        assertEquals(0, trimmed!!.left)
+        assertEquals(306, trimmed.top)
+        assertEquals(2040, trimmed.width)
+        assertEquals(918, trimmed.height)
+    }
 }

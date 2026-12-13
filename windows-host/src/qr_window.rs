@@ -230,7 +230,7 @@ pub fn show_qr_popup(
     let state_ptr = Box::into_raw(state);
 
     let title_w = to_wide_null("LanClip — Pair Android Device");
-    let hwnd = unsafe {
+    let hwnd = match unsafe {
         CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_NOACTIVATE,
             class_name,
@@ -244,7 +244,15 @@ pub fn show_qr_popup(
             None,
             hinstance,
             Some(state_ptr as *const _),
-        )?
+        )
+    } {
+        Ok(hwnd) => hwnd,
+        Err(err) => {
+            unsafe {
+                drop(Box::from_raw(state_ptr));
+            }
+            return Err(err.into());
+        }
     };
 
     unsafe {

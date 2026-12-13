@@ -102,10 +102,12 @@ fn enforce_paired_mac(
                 expected_mac = %expected_str,
                 "Blocked request from non-paired MAC address"
             );
-            state.notify_security_warning(
-                "LanClip Security Warning",
-                format!("Unrecognized MAC {actual_str} ({peer_ip}) attempted request while paired to {expected_str}"),
-            );
+            if rate_limiter.allow_security_toast() {
+                state.notify_security_warning(
+                    "LanClip Security Warning",
+                    format!("Unrecognized MAC {actual_str} ({peer_ip}) attempted request while paired to {expected_str}"),
+                );
+            }
             rate_limiter.record_failure(peer_addr.ip());
             return Err(AppError::MacMismatch);
         }
@@ -147,13 +149,15 @@ async fn handle_handshake(
             PairingState::Paired(existing) => {
                 if let Some(expected_mac) = existing.paired_mac {
                     if incoming_mac != Some(expected_mac) {
-                        let actual = incoming_mac
-                            .map(|m| format_mac(&m))
-                            .unwrap_or_else(|| "UNKNOWN".into());
-                        app.notify_security_warning(
-                            "LanClip Security Warning",
-                            format!("Rejected unauthorized pairing attempt from MAC {actual} ({peer_v4})"),
-                        );
+                        if srv.rate_limiter.allow_security_toast() {
+                            let actual = incoming_mac
+                                .map(|m| format_mac(&m))
+                                .unwrap_or_else(|| "UNKNOWN".into());
+                            app.notify_security_warning(
+                                "LanClip Security Warning",
+                                format!("Rejected unauthorized pairing attempt from MAC {actual} ({peer_v4})"),
+                            );
+                        }
                     } else {
                         app.notify_info(
                             "LanClip Handshake Rejected",
@@ -322,16 +326,13 @@ async fn handle_image(
     };
     let incoming_mac = resolve_mac_async(mac_resolver, peer_v4, bound_ip).await;
 
-    let (k_c2s, mode, max_image_kb, save_to_documents, client_name, updated_session) = {
-        let mut app = srv.app.write().await;
+    // 3. Optimistic read-only validation so 15MB AEAD decryption never holds AppState write lock.
+    let candidate_key = {
+        let app = srv.app.read().await;
         if app.mode == OperatingMode::Disabled {
             return Err(AppError::Disabled);
         }
-        let mode = app.mode;
-        let max_image_kb = app.max_image_kb;
-        let save_to_documents = app.save_to_documents;
-
-        let k_c2s = match &app.pairing {
+        match &app.pairing {
             PairingState::Paired(session) => {
                 use subtle::ConstantTimeEq;
                 if !bool::from(header.sid.ct_eq(&session.sid)) {
@@ -349,27 +350,50 @@ async fn handle_image(
                 srv.rate_limiter.record_failure(peer.ip());
                 return Err(AppError::Unauthorized);
             }
-        };
+        }
+    };
 
-        // Authenticate header AAD and decrypt inside Zeroizing buffer.
-        let plaintext = match decrypt_lclp_payload(&header, &body, &k_c2s) {
-            Ok(pt) => pt,
-            Err(err) => {
-                srv.rate_limiter.record_failure(peer.ip());
-                return Err(err);
-            }
-        };
+    // 4. Authenticate header AAD and decrypt off-lock in a blocking worker into Zeroizing buffer.
+    let decrypt_header = header.clone();
+    let decrypt_body = body;
+    let plaintext = match tokio::task::spawn_blocking(move || {
+        decrypt_lclp_payload(&decrypt_header, &decrypt_body, &candidate_key)
+    })
+    .await
+    .map_err(|e| AppError::Internal(e.to_string()))?
+    {
+        Ok(pt) => pt,
+        Err(err) => {
+            srv.rate_limiter.record_failure(peer.ip());
+            return Err(err);
+        }
+    };
 
+    // 5. Commit replay window atomically in microseconds now that AEAD tag verified.
+    let (mode, max_image_kb, save_to_documents, client_name, updated_session) = {
+        let mut app = srv.app.write().await;
+        if app.mode == OperatingMode::Disabled {
+            return Err(AppError::Disabled);
+        }
+        let mode = app.mode;
+        let max_image_kb = app.max_image_kb;
+        let save_to_documents = app.save_to_documents;
         let updated_session = match &mut app.pairing {
             PairingState::Paired(session) => {
+                use subtle::ConstantTimeEq;
+                if !bool::from(header.sid.ct_eq(&session.sid)) {
+                    return Err(AppError::Unauthorized);
+                }
+                if header.seq_num <= session.last_seq_num {
+                    srv.rate_limiter.record_failure(peer.ip());
+                    return Err(AppError::ReplayRejected);
+                }
                 session.last_seq_num = header.seq_num;
                 session.clone()
             }
-            _ => unreachable!(),
+            _ => return Err(AppError::Unauthorized),
         };
-
         (
-            plaintext,
             mode,
             max_image_kb,
             save_to_documents,
@@ -388,10 +412,10 @@ async fn handle_image(
 
     let auto_paste = mode == OperatingMode::CopyAndAutoPaste;
     let should_save = save_to_documents && mode != OperatingMode::Disabled;
-    let incoming_bytes = k_c2s.len();
+    let incoming_bytes = plaintext.len();
     let (pasted, dib_bytes, saved_path) = tokio::task::spawn_blocking(move || -> Result<(bool, usize, Option<std::path::PathBuf>), AppError> {
         let (dib, saved_path) =
-            decode_and_process_image(&k_c2s, img_format, max_image_kb, should_save)?;
+            decode_and_process_image(&plaintext, img_format, max_image_kb, should_save)?;
         let dib_len = dib.len();
         write_dib_to_clipboard(&dib).map_err(|e| AppError::Internal(e.to_string()))?;
         let mut pasted = false;
@@ -467,8 +491,8 @@ mod tests {
         pairing: PairingState,
         notifications_enabled: bool,
         mac_map: Vec<(Ipv4Addr, [u8; 6])>,
-    ) -> (Router, mpsc_rx_alias::UnboundedReceiver<UiCommand>) {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    ) -> (Router, mpsc_rx_alias::Receiver<UiCommand>) {
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
         let mut map = HashMap::new();
         for (ip, mac) in mac_map {
             map.insert(ip, mac);
@@ -662,7 +686,7 @@ mod tests {
             port: 54821,
             paired_mac: Some(phone_mac),
         };
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
         let mut map = HashMap::new();
         map.insert(phone_ip, phone_mac);
         let state = Arc::new(tokio::sync::RwLock::new(AppState {
@@ -715,7 +739,7 @@ mod tests {
             port: 54821,
             paired_mac: Some(phone_mac),
         };
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
         let mut map = HashMap::new();
         map.insert(phone_ip, phone_mac);
         let state = Arc::new(tokio::sync::RwLock::new(AppState {
@@ -748,5 +772,58 @@ mod tests {
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(json["error"], "DISABLED");
+    }
+
+    #[tokio::test]
+    async fn forged_high_seq_image_does_not_advance_replay_window() {
+        let sid = [0xDD; 16];
+        let k_c2s = [0x77; 32];
+        let phone_mac = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
+        let phone_ip = Ipv4Addr::new(192, 168, 1, 53);
+        let session = SessionState {
+            sid,
+            k_c2s: Zeroizing::new(k_c2s),
+            k_s2c: Zeroizing::new([0x88; 32]),
+            last_seq_num: 0,
+            client_name: "Pixel".into(),
+            port: 54821,
+            paired_mac: Some(phone_mac),
+        };
+        let (app, _rx) = test_app_and_rx(
+            OperatingMode::CopyOnly,
+            PairingState::Paired(session),
+            false,
+            vec![(phone_ip, phone_mac)],
+        );
+
+        let mut forged = build_lclp_frame_for_test(FLAG_JPEG, &sid, 999, [1, 2, 3, 4], &k_c2s, b"fake");
+        let last = forged.len() - 1;
+        forged[last] ^= 0xFF;
+
+        let req_bad = with_connect_info(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/image")
+                .header("X-LanClip-Client", "android-v1")
+                .body(Body::from(forged))
+                .unwrap(),
+            phone_ip,
+        );
+        let resp_bad = app.clone().oneshot(req_bad).await.unwrap();
+        assert_eq!(resp_bad.status(), StatusCode::BAD_REQUEST);
+
+        // Legitimate frame with seq_num=1 must still succeed because AEAD failure didn't bump window.
+        let valid_ping = build_lclp_frame_for_test(FLAG_PING, &sid, 1, [2, 3, 4, 5], &k_c2s, &[]);
+        let req_ok = with_connect_info(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/ping")
+                .header("X-LanClip-Client", "android-v1")
+                .body(Body::from(valid_ping))
+                .unwrap(),
+            phone_ip,
+        );
+        let resp_ok = app.oneshot(req_ok).await.unwrap();
+        assert_eq!(resp_ok.status(), StatusCode::OK);
     }
 }

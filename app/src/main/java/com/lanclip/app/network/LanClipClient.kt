@@ -5,19 +5,27 @@ import com.lanclip.app.crypto.FrameCipher
 import com.lanclip.app.crypto.HybridKemHandshake
 import com.lanclip.app.crypto.PairedSession
 import com.lanclip.app.crypto.PairingQrData
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.json.JSONObject
+import java.io.IOException
 import java.net.InetAddress
 import java.util.Arrays
 import java.util.concurrent.TimeUnit
 import javax.net.SocketFactory
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 data class HandshakeOutcome(
     val session: PairedSession,
@@ -81,10 +89,10 @@ class LanClipClient {
 
         if (isPing) {
             builder
-                .callTimeout(500, TimeUnit.MILLISECONDS)
-                .connectTimeout(450, TimeUnit.MILLISECONDS)
-                .readTimeout(500, TimeUnit.MILLISECONDS)
-                .writeTimeout(450, TimeUnit.MILLISECONDS)
+                .callTimeout(1500, TimeUnit.MILLISECONDS)
+                .connectTimeout(1000, TimeUnit.MILLISECONDS)
+                .readTimeout(1500, TimeUnit.MILLISECONDS)
+                .writeTimeout(1000, TimeUnit.MILLISECONDS)
         } else {
             builder
                 .callTimeout(10, TimeUnit.SECONDS)
@@ -93,6 +101,27 @@ class LanClipClient {
                 .writeTimeout(5, TimeUnit.SECONDS)
         }
         return builder.build()
+    }
+
+    private suspend fun Call.awaitResponse(): Response = suspendCancellableCoroutine { cont ->
+        cont.invokeOnCancellation { cancel() }
+        enqueue(
+            object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) {
+                        cont.resumeWithException(e)
+                    }
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    if (cont.isActive) {
+                        cont.resume(response)
+                    } else {
+                        response.close()
+                    }
+                }
+            },
+        )
     }
 
     fun shutdown() {
@@ -120,7 +149,7 @@ class LanClipClient {
                 .post(prepared.requestJson.toRequestBody(JSON_MEDIA))
                 .build()
 
-            client.newCall(request).execute().use { resp ->
+            client.newCall(request).awaitResponse().use { resp ->
                 val body = resp.body.string()
                 if (!resp.isSuccessful) {
                     val msg = parseErrorMessage(body, "HTTP ${resp.code}")
@@ -130,6 +159,8 @@ class LanClipClient {
                 val maxImageKb = parseMaxImageKb(JSONObject(body))
                 Result.success(HandshakeOutcome(session, maxImageKb))
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Result.failure(e)
         } finally {
@@ -160,7 +191,7 @@ class LanClipClient {
                 .post(builtFrame.toRequestBody(BINARY_MEDIA))
                 .build()
 
-            client.newCall(request).execute().use { resp ->
+            client.newCall(request).awaitResponse().use { resp ->
                 val body = resp.body.string()
                 when (resp.code) {
                     200 -> {
@@ -174,6 +205,8 @@ class LanClipClient {
                     else -> PingResult.Unreachable
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
             PingResult.Unreachable
         } finally {
@@ -206,7 +239,7 @@ class LanClipClient {
                 .post(builtFrame.toRequestBody(BINARY_MEDIA))
                 .build()
 
-            client.newCall(request).execute().use { resp ->
+            client.newCall(request).awaitResponse().use { resp ->
                 val body = resp.body.string()
                 when (resp.code) {
                     200 -> {
@@ -222,6 +255,8 @@ class LanClipClient {
                     else -> ImageSendResult.Unreachable
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
             ImageSendResult.Unreachable
         } finally {

@@ -48,11 +48,12 @@ class WifiNetworkMonitor(context: Context) {
             .build()
         try {
             cm.registerNetworkCallback(request, callback)
-            _wifiNetwork.value = findCurrentWifiNetwork()
-        } catch (t: Throwable) {
+        } catch (_: SecurityException) {
             started.set(false)
-            throw t
+        } catch (_: RuntimeException) {
+            started.set(false)
         }
+        _wifiNetwork.value = findCurrentWifiNetwork()
     }
 
     fun stop() {
