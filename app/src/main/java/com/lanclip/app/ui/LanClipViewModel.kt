@@ -5,12 +5,19 @@ import android.graphics.Bitmap
 import android.net.Network
 import android.net.Uri
 import android.os.Build
+import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.lanclip.app.camera.CameraXImagePayloadProvider
+import com.lanclip.app.camera.CaptureQueue
+import com.lanclip.app.camera.CapturedRawFrame
 import com.lanclip.app.camera.ImagePayload
 import com.lanclip.app.camera.ImagePayloadEncoder
 import com.lanclip.app.camera.ImagePayloadProvider
+import com.lanclip.app.camera.MAX_CAPTURE_QUEUE_SIZE
 import com.lanclip.app.camera.NormalizedCropRect
+import com.lanclip.app.camera.ReserveOutcome
+import com.lanclip.app.camera.SHUTTER_COOLDOWN_MS
 import com.lanclip.app.camera.SharedImageDecoder
 import com.lanclip.app.crypto.PairingQrData
 import com.lanclip.app.crypto.SessionStore
@@ -18,7 +25,11 @@ import com.lanclip.app.network.ImageSendResult
 import com.lanclip.app.network.LanClipClient
 import com.lanclip.app.network.PingResult
 import com.lanclip.app.network.WifiNetworkMonitor
+import java.util.concurrent.Executor
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -29,6 +40,8 @@ import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.time.Duration.Companion.milliseconds
@@ -63,6 +76,9 @@ data class LanClipUiState(
     val status: ConnectionStatus = ConnectionStatus.Checking,
     val cameraMode: CameraMode = CameraMode.OFF,
     val isCapturing: Boolean = false,
+    val isShutterCooldown: Boolean = false,
+    val hardwareCapturesPending: Int = 0,
+    val queuedUploadCount: Int = 0,
     val isRefreshing: Boolean = false,
     val isProcessingSharedImage: Boolean = false,
     val flashEnabled: Boolean = false,
@@ -75,7 +91,10 @@ data class LanClipUiState(
     val lastCaptureSummary: String? = null,
     val pairedSuccessTick: Long = 0L,
     val captureSuccessTick: Long = 0L,
-)
+) {
+    val totalPendingCaptures: Int
+        get() = hardwareCapturesPending + queuedUploadCount
+}
 
 internal object LanClipStateTransitions {
     fun openCamera(state: LanClipUiState): LanClipUiState =
@@ -92,6 +111,7 @@ internal object LanClipStateTransitions {
         state.copy(
             cameraMode = CameraMode.OFF,
             flashEnabled = false,
+            isShutterCooldown = false,
             feedbackMessage = reasonFeedback ?: state.feedbackMessage,
         )
 
@@ -103,6 +123,74 @@ internal object LanClipStateTransitions {
         } else {
             CameraMode.OFF
         }
+
+    fun shouldClearPendingCrop(
+        cropSourceForReturn: CropSource?,
+        sendResult: ImageSendResult,
+    ): Boolean = cropSourceForReturn != null || sendResult is ImageSendResult.SessionExpired
+
+    fun applySendResult(
+        state: LanClipUiState,
+        host: String,
+        sendResult: ImageSendResult,
+        summaryNoun: String,
+        cropSourceForReturn: CropSource?,
+    ): LanClipUiState {
+        val returnCameraMode = cropSourceForReturn?.let { cameraModeAfterCropConfirm() }
+        val returnFlashEnabled = if (returnCameraMode == CameraMode.OFF) false else state.flashEnabled
+        // Preserve an active CropImageScreen when a background non-crop queue item completes.
+        val nextPendingCrop = if (shouldClearPendingCrop(cropSourceForReturn, sendResult)) {
+            null
+        } else {
+            state.pendingCrop
+        }
+
+        return when (sendResult) {
+            is ImageSendResult.Success -> {
+                val isPasted = sendResult.status == "pasted"
+                val msg = if (isPasted) "Pasted to PC" else "Copied to PC"
+                val summary = if (isPasted) {
+                    "Last $summaryNoun pasted to $host"
+                } else {
+                    "Last $summaryNoun copied to $host"
+                }
+                state.copy(
+                    status = ConnectionStatus.Connected(
+                        host,
+                        if (isPasted) "auto_paste" else "copy_only",
+                    ),
+                    maxImageKb = sendResult.maxImageKb,
+                    pendingCrop = nextPendingCrop,
+                    cameraMode = returnCameraMode ?: state.cameraMode,
+                    flashEnabled = returnFlashEnabled,
+                    feedbackMessage = msg,
+                    lastCaptureSummary = summary,
+                    captureSuccessTick = state.captureSuccessTick + 1L,
+                )
+            }
+            ImageSendResult.SessionExpired -> state.copy(
+                status = ConnectionStatus.SessionExpired(host),
+                pendingCrop = null,
+                cameraMode = CameraMode.OFF,
+                flashEnabled = false,
+                isShutterCooldown = false,
+                feedbackMessage = "Session expired — scan QR to re-pair",
+            )
+            is ImageSendResult.Rejected -> state.copy(
+                pendingCrop = nextPendingCrop,
+                cameraMode = returnCameraMode ?: state.cameraMode,
+                flashEnabled = returnFlashEnabled,
+                feedbackMessage = "Host rejected: ${sendResult.message}",
+            )
+            ImageSendResult.Unreachable -> state.copy(
+                status = ConnectionStatus.Unreachable(host, "Unreachable"),
+                pendingCrop = nextPendingCrop,
+                cameraMode = returnCameraMode ?: state.cameraMode,
+                flashEnabled = returnFlashEnabled,
+                feedbackMessage = "PC unreachable — check Wi-Fi or re-scan",
+            )
+        }
+    }
 }
 
 class LanClipViewModel(application: Application) : AndroidViewModel(application) {
@@ -116,16 +204,37 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
     private val wifiMonitor = WifiNetworkMonitor(application)
     private val client = LanClipClient()
 
+    private val cameraCaptureExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "lanclip-capture").apply {
+            isDaemon = true
+        }
+    }
+    val captureExecutor: Executor
+        get() = cameraCaptureExecutor
+
+    private val captureQueue = CaptureQueue<CapturedRawFrame>(
+        maxQueueSize = MAX_CAPTURE_QUEUE_SIZE,
+        cooldownMs = SHUTTER_COOLDOWN_MS,
+    )
+    private val hardwareCaptureMutex = Mutex()
+    private val wireSeqMutex = Mutex()
+    private val hardwareJobsLock = Any()
+    private val hardwareCaptureJobs = LinkedHashSet<Job>()
+
     private val _uiState = MutableStateFlow(LanClipUiState())
     val uiState: StateFlow<LanClipUiState> = _uiState.asStateFlow()
 
     private var idleCloseJob: Job? = null
     private var feedbackJob: Job? = null
+    private var cooldownJob: Job? = null
     private var refreshJob: Job? = null
     private var shareJob: Job? = null
     private var captureJob: Job? = null
+    private var queueWorkerJob: Job? = null
     private var pairingJob: Job? = null
     private var nextCropId: Long = 1L
+    private var lastCropTriggerElapsedMs: Long = 0L
+    private var hasCropTrigger: Boolean = false
 
     init {
         wifiMonitor.start()
@@ -149,13 +258,27 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
     override fun onCleared() {
         idleCloseJob?.cancel()
         feedbackJob?.cancel()
+        cooldownJob?.cancel()
         refreshJob?.cancel()
         shareJob?.cancel()
         captureJob?.cancel()
+        cancelHardwareCaptureJobs()
+        queueWorkerJob?.cancel()
+        queueWorkerJob = null
+        captureQueue.drainAndWipe { it.wipe() }
         pairingJob?.cancel()
-        _uiState.update { it.copy(pendingCrop = null) }
+        _uiState.update {
+            it.copy(
+                pendingCrop = null,
+                isCapturing = false,
+                isShutterCooldown = false,
+                hardwareCapturesPending = 0,
+                queuedUploadCount = 0,
+            )
+        }
         wifiMonitor.stop()
         client.shutdown()
+        cameraCaptureExecutor.shutdown()
     }
 
     fun onResume() {
@@ -219,44 +342,52 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private suspend fun pingHostWithSession(wifi: Network): ConnectionStatus {
-        val alloc = sessionStore.allocateNextSeqNum()
-        if (alloc == null) {
-            _uiState.update { it.copy(status = ConnectionStatus.Unpaired) }
-            return ConnectionStatus.Unpaired
-        }
+        return wireSeqMutex.withLock {
+            val alloc = sessionStore.allocateNextSeqNum()
+            if (alloc == null) {
+                _uiState.update { it.copy(status = ConnectionStatus.Unpaired) }
+                return@withLock ConnectionStatus.Unpaired
+            }
 
-        val (activeSession, seqNum) = alloc
-        var clearExpiredSession = false
-        val computedStatus: ConnectionStatus
-        try {
-            val res = client.ping(wifi, activeSession, seqNum)
-            if (res is PingResult.SessionExpired) {
-                clearExpiredSession = true
+            val (activeSession, seqNum) = alloc
+            var clearExpiredSession = false
+            val computedStatus: ConnectionStatus
+            try {
+                val res = client.ping(wifi, activeSession, seqNum)
+                if (res is PingResult.SessionExpired) {
+                    clearExpiredSession = true
+                }
+                computedStatus = when (res) {
+                    is PingResult.Connected -> ConnectionStatus.Connected(activeSession.host, res.hostMode)
+                    PingResult.SessionExpired -> ConnectionStatus.SessionExpired(activeSession.host)
+                    is PingResult.Forbidden -> ConnectionStatus.Unreachable(activeSession.host, res.reason)
+                    PingResult.Unreachable -> ConnectionStatus.Unreachable(activeSession.host, "Timeout")
+                }
+                _uiState.update { state ->
+                    val nextMaxKb = if (res is PingResult.Connected) res.maxImageKb else state.maxImageKb
+                    state.copy(status = computedStatus, maxImageKb = nextMaxKb)
+                }
+            } finally {
+                activeSession.wipeInMemory()
             }
-            computedStatus = when (res) {
-                is PingResult.Connected -> ConnectionStatus.Connected(activeSession.host, res.hostMode)
-                PingResult.SessionExpired -> ConnectionStatus.SessionExpired(activeSession.host)
-                is PingResult.Forbidden -> ConnectionStatus.Unreachable(activeSession.host, res.reason)
-                PingResult.Unreachable -> ConnectionStatus.Unreachable(activeSession.host, "Timeout")
+            if (clearExpiredSession) {
+                sessionStore.clearSession()
             }
-            _uiState.update { state ->
-                val nextMaxKb = if (res is PingResult.Connected) res.maxImageKb else state.maxImageKb
-                state.copy(status = computedStatus, maxImageKb = nextMaxKb)
-            }
-        } finally {
-            activeSession.wipeInMemory()
+            computedStatus
         }
-        if (clearExpiredSession) {
-            sessionStore.clearSession()
-        }
-        return computedStatus
     }
 
     fun openCamera() {
         val prev = _uiState.value
         val next = LanClipStateTransitions.openCamera(prev)
-        _uiState.value = next
+        val remainingCooldown = captureQueue.remainingCooldownMs(SystemClock.elapsedRealtime())
+        _uiState.value = next.copy(
+            isShutterCooldown = next.cameraMode == CameraMode.CAPTURE && remainingCooldown > 0L,
+        )
         if (next.cameraMode == CameraMode.CAPTURE) {
+            if (remainingCooldown > 0L) {
+                startCooldownTimer(remainingCooldown)
+            }
             refreshConnectionStatus()
             restartIdleCloseTimer()
         } else if (next.feedbackMessage != null) {
@@ -265,13 +396,22 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun openQrScanner() {
-        _uiState.update { LanClipStateTransitions.openQrScanner(it) }
+        cancelHardwareCaptureJobs()
+        cooldownJob?.cancel()
+        cooldownJob = null
+        _uiState.update {
+            LanClipStateTransitions.openQrScanner(it).copy(isShutterCooldown = false)
+        }
         restartIdleCloseTimer()
     }
 
     fun closeCamera(reasonFeedback: String? = null) {
         idleCloseJob?.cancel()
         idleCloseJob = null
+        cooldownJob?.cancel()
+        cooldownJob = null
+        // Stop incomplete sensor captures, but preserve already-captured queue items in background.
+        cancelHardwareCaptureJobs()
         _uiState.update { LanClipStateTransitions.closeCamera(it, reasonFeedback) }
         if (reasonFeedback != null) {
             scheduleFeedbackClear()
@@ -293,6 +433,9 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
     fun onQrDecoded(qrData: PairingQrData) {
         idleCloseJob?.cancel()
         idleCloseJob = null
+        cooldownJob?.cancel()
+        cooldownJob = null
+        cancelHardwareCaptureJobs()
         pairingJob?.cancel()
 
         pairingJob = viewModelScope.launch {
@@ -302,6 +445,7 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
                     it.copy(
                         cameraMode = CameraMode.OFF,
                         flashEnabled = false,
+                        isShutterCooldown = false,
                         feedbackMessage = "Connect to the same private Wi-Fi first",
                     )
                 }
@@ -313,6 +457,7 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
                 it.copy(
                     cameraMode = CameraMode.OFF,
                     flashEnabled = false,
+                    isShutterCooldown = false,
                     status = ConnectionStatus.Pairing(qrData.host),
                 )
             }
@@ -359,6 +504,25 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
     fun captureAndSend(provider: ImagePayloadProvider?) {
         val snapshot = _uiState.value
         if (provider == null || snapshot.isCapturing || snapshot.pendingCrop != null) return
+        if (snapshot.status !is ConnectionStatus.Connected) {
+            showFeedback("Pair and connect to your PC before capturing")
+            return
+        }
+
+        if (snapshot.cropAfterCameraCapture) {
+            captureForCrop(provider)
+        } else {
+            enqueueNonCropCapture(provider)
+        }
+    }
+
+    private fun captureForCrop(provider: ImagePayloadProvider) {
+        val nowMs = SystemClock.elapsedRealtime()
+        if (hasCropTrigger && (nowMs - lastCropTriggerElapsedMs) in 0L until SHUTTER_COOLDOWN_MS) {
+            return
+        }
+        hasCropTrigger = true
+        lastCropTriggerElapsedMs = nowMs
 
         captureJob?.cancel()
         captureJob = viewModelScope.launch {
@@ -386,29 +550,19 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
             }
 
             try {
-                if (_uiState.value.cropAfterCameraCapture) {
-                    val cropBitmap = provider.captureBitmapForCrop()
-                    val cropState = PendingCropState(
-                        id = nextCropId++,
-                        bitmap = cropBitmap,
-                        source = CropSource.CAMERA,
-                    )
-                    _uiState.update {
-                        it.copy(
-                            isCapturing = false,
-                            pendingCrop = cropState,
-                        )
-                    }
-                    return@launch
-                }
-
-                val targetMaxKb = _uiState.value.maxImageKb
-                val payload = provider.captureImage(maxImageKb = targetMaxKb)
-                sendPreparedPayload(
-                    wifi = wifi,
-                    payload = payload,
-                    summaryNoun = "snap",
+                val cropBitmap = provider.captureBitmapForCrop()
+                val cropState = PendingCropState(
+                    id = nextCropId++,
+                    bitmap = cropBitmap,
+                    source = CropSource.CAMERA,
                 )
+                _uiState.update {
+                    it.copy(
+                        isCapturing = false,
+                        pendingCrop = cropState,
+                    )
+                }
+                return@launch
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 _uiState.update {
@@ -422,6 +576,215 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
                 }
             }
             scheduleFeedbackClear()
+        }
+    }
+
+    private fun enqueueNonCropCapture(provider: ImagePayloadProvider) {
+        val wifiAtTap = wifiMonitor.currentWifiNetwork()
+        if (wifiAtTap == null) {
+            showFeedback("Check Wi-Fi connection")
+            return
+        }
+
+        val reservation = captureQueue.tryReserveCapture(SystemClock.elapsedRealtime())
+        when (reservation.outcome) {
+            ReserveOutcome.COOLDOWN -> return
+            ReserveOutcome.QUEUE_FULL -> {
+                showFeedback("Queue full ($MAX_CAPTURE_QUEUE_SIZE/$MAX_CAPTURE_QUEUE_SIZE) — sending to PC")
+                return
+            }
+            ReserveOutcome.RESERVED -> Unit
+        }
+
+        val queueSnapshot = captureQueue.snapshot()
+        _uiState.update {
+            it.copy(
+                isShutterCooldown = true,
+                hardwareCapturesPending = queueSnapshot.hardwareCapturesPending,
+                queuedUploadCount = queueSnapshot.queuedUploadCount,
+                shutterFlashTick = it.shutterFlashTick + 1L,
+            )
+        }
+        startCooldownTimer(SHUTTER_COOLDOWN_MS)
+        restartIdleCloseTimer()
+
+        lateinit var hardwareJob: Job
+        hardwareJob = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            var rawFrame: CapturedRawFrame? = null
+            var handedOff = false
+            try {
+                val existingSession = sessionStore.getSession()
+                if (existingSession == null) {
+                    captureQueue.abortReservation(reservation.generation)
+                    syncQueueUiState()
+                    closeCamera("Scan PC QR code to pair first")
+                    _uiState.update { it.copy(status = ConnectionStatus.Unpaired) }
+                    return@launch
+                }
+                existingSession.wipeInMemory()
+
+                rawFrame = hardwareCaptureMutex.withLock {
+                    provider.captureRawFrame()
+                }
+                val captured = rawFrame
+                val enqueueResult = captureQueue.completeReservation(reservation.generation, captured)
+                if (enqueueResult.accepted) {
+                    handedOff = true
+                    syncQueueUiState()
+                    if (enqueueResult.shouldStartWorker) {
+                        startQueueWorker()
+                    }
+                }
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                _uiState.update {
+                    it.copy(feedbackMessage = "Capture error: ${e.message ?: "Failed"}")
+                }
+                scheduleFeedbackClear()
+            } finally {
+                if (!handedOff) {
+                    rawFrame?.wipe()
+                    captureQueue.abortReservation(reservation.generation)
+                    syncQueueUiState()
+                }
+                synchronized(hardwareJobsLock) {
+                    hardwareCaptureJobs.remove(hardwareJob)
+                }
+                val st = _uiState.value
+                if (st.cameraMode != CameraMode.OFF && st.pendingCrop == null) {
+                    restartIdleCloseTimer()
+                }
+            }
+        }
+        synchronized(hardwareJobsLock) {
+            hardwareCaptureJobs.add(hardwareJob)
+        }
+        hardwareJob.start()
+    }
+
+    private fun startQueueWorker() {
+        queueWorkerJob = viewModelScope.launch {
+            try {
+                while (true) {
+                    val nextFrame = captureQueue.pollNextOrStopWorker() ?: break
+                    syncQueueUiState()
+
+                    var stopQueueAfterError = false
+                    try {
+                        val targetMaxKb = _uiState.value.maxImageKb
+                        val payload = try {
+                            withContext(Dispatchers.Default) {
+                                CameraXImagePayloadProvider.encodeRawFrame(nextFrame, targetMaxKb)
+                            }
+                        } finally {
+                            nextFrame.wipe()
+                        }
+
+                        val wifi = wifiMonitor.currentWifiNetwork()
+                        if (wifi == null) {
+                            payload.wipe()
+                            stopQueueAfterError = true
+                            val discarded = drainAndAbortBatch()
+                            _uiState.update { state ->
+                                val hostLabel = (state.status as? ConnectionStatus.Connected)?.host
+                                    ?: (state.status as? ConnectionStatus.Unreachable)?.host
+                                    ?: "PC"
+                                val suffix = if (discarded > 0) " ($discarded queued discarded)" else ""
+                                state.copy(
+                                    status = ConnectionStatus.Unreachable(hostLabel, "No active Wi-Fi"),
+                                    feedbackMessage = "Check Wi-Fi connection$suffix",
+                                )
+                            }
+                            scheduleFeedbackClear(durationMs = 4000L)
+                            break
+                        }
+
+                        val outcome = sendPreparedPayload(
+                            wifi = wifi,
+                            payload = payload,
+                            summaryNoun = "snap",
+                            cropSourceForReturn = null,
+                        )
+                        if (outcome !is ImageSendResult.Success) {
+                            stopQueueAfterError = true
+                            val discarded = drainAndAbortBatch()
+                            if (discarded > 0) {
+                                val baseMsg = _uiState.value.feedbackMessage ?: "Transfer failed"
+                                showFeedback("$baseMsg ($discarded queued discarded)")
+                            } else {
+                                scheduleFeedbackClear()
+                            }
+                            break
+                        } else {
+                            scheduleFeedbackClear()
+                        }
+                    } catch (e: CancellationException) {
+                        nextFrame.wipe()
+                        throw e
+                    } catch (_: OutOfMemoryError) {
+                        nextFrame.wipe()
+                        showFeedback("Low memory — photo skipped")
+                    } catch (e: Exception) {
+                        nextFrame.wipe()
+                        showFeedback("Capture error: ${e.message ?: "Failed"}")
+                    } finally {
+                        if (!stopQueueAfterError) {
+                            captureQueue.finishCurrentItem()
+                        }
+                        syncQueueUiState()
+                    }
+                }
+            } finally {
+                captureQueue.markWorkerStopped()
+                syncQueueUiState()
+            }
+        }
+    }
+
+    private fun drainAndAbortBatch(): Int {
+        cancelHardwareCaptureJobs()
+        cooldownJob?.cancel()
+        cooldownJob = null
+        val discarded = captureQueue.drainAndWipe { it.wipe() }
+        val snap = captureQueue.snapshot()
+        _uiState.update {
+            it.copy(
+                isShutterCooldown = false,
+                hardwareCapturesPending = snap.hardwareCapturesPending,
+                queuedUploadCount = snap.queuedUploadCount,
+            )
+        }
+        return discarded
+    }
+
+    private fun startCooldownTimer(durationMs: Long) {
+        cooldownJob?.cancel()
+        cooldownJob = viewModelScope.launch {
+            delay(durationMs.milliseconds)
+            val remaining = captureQueue.remainingCooldownMs(SystemClock.elapsedRealtime())
+            if (remaining > 0L) {
+                delay(remaining.milliseconds)
+            }
+            _uiState.update { it.copy(isShutterCooldown = false) }
+        }
+    }
+
+    private fun syncQueueUiState() {
+        val snap = captureQueue.snapshot()
+        _uiState.update {
+            it.copy(
+                hardwareCapturesPending = snap.hardwareCapturesPending,
+                queuedUploadCount = snap.queuedUploadCount,
+            )
+        }
+    }
+
+    private fun cancelHardwareCaptureJobs() {
+        val jobsSnapshot = synchronized(hardwareJobsLock) {
+            hardwareCaptureJobs.toList()
+        }
+        for (job in jobsSnapshot) {
+            job.cancel()
         }
     }
 
@@ -494,6 +857,9 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
     fun handleSharedImage(uri: Uri) {
         shareJob?.cancel()
         captureJob?.cancel()
+        cancelHardwareCaptureJobs()
+        cooldownJob?.cancel()
+        cooldownJob = null
         shareJob = viewModelScope.launch {
             idleCloseJob?.cancel()
             idleCloseJob = null
@@ -501,6 +867,7 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
                 it.copy(
                     isProcessingSharedImage = true,
                     isCapturing = false,
+                    isShutterCooldown = false,
                     pendingCrop = null,
                     cameraMode = CameraMode.OFF,
                     flashEnabled = false,
@@ -598,100 +965,72 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
         payload: ImagePayload,
         summaryNoun: String,
         cropSourceForReturn: CropSource? = null,
-    ) {
-        val alloc = sessionStore.allocateNextSeqNum()
-        if (alloc == null) {
-            payload.wipe()
-            _uiState.update {
-                it.copy(
-                    status = ConnectionStatus.Unpaired,
-                    cameraMode = CameraMode.OFF,
-                    flashEnabled = false,
-                    pendingCrop = null,
-                    feedbackMessage = "Scan PC QR code to pair first",
-                )
-            }
-            return
-        }
-
-        val (session, seqNum) = alloc
-        try {
-            val sendResult = client.sendImage(
-                wifiNetwork = wifi,
-                session = session,
-                seqNum = seqNum,
-                imageFlag = payload.frameFlag,
-                compressedPlaintext = payload.bytes,
-            )
-
-            if (sendResult is ImageSendResult.SessionExpired) {
-                sessionStore.clearSession()
-            }
-
-            _uiState.update { state ->
-                val returnCameraMode = cropSourceForReturn?.let {
-                    LanClipStateTransitions.cameraModeAfterCropConfirm()
-                }
-                val returnFlashEnabled = if (returnCameraMode == CameraMode.OFF) false else state.flashEnabled
-
-                when (sendResult) {
-                    is ImageSendResult.Success -> {
-                        val isPasted = sendResult.status == "pasted"
-                        val msg = if (isPasted) "Pasted to PC" else "Copied to PC"
-                        val summary = if (isPasted) {
-                            "Last $summaryNoun pasted to ${session.host}"
-                        } else {
-                            "Last $summaryNoun copied to ${session.host}"
-                        }
-                        state.copy(
-                            status = ConnectionStatus.Connected(
-                                session.host,
-                                if (isPasted) "auto_paste" else "copy_only",
-                            ),
-                            maxImageKb = sendResult.maxImageKb,
+    ): ImageSendResult? {
+        return try {
+            wireSeqMutex.withLock {
+                val alloc = sessionStore.allocateNextSeqNum()
+                if (alloc == null) {
+                    _uiState.update {
+                        it.copy(
+                            status = ConnectionStatus.Unpaired,
+                            cameraMode = CameraMode.OFF,
+                            flashEnabled = false,
+                            isShutterCooldown = false,
                             pendingCrop = null,
-                            cameraMode = returnCameraMode ?: state.cameraMode,
-                            flashEnabled = returnFlashEnabled,
-                            feedbackMessage = msg,
-                            lastCaptureSummary = summary,
-                            captureSuccessTick = state.captureSuccessTick + 1L,
+                            feedbackMessage = "Scan PC QR code to pair first",
                         )
                     }
-                    ImageSendResult.SessionExpired -> state.copy(
-                        status = ConnectionStatus.SessionExpired(session.host),
-                        pendingCrop = null,
-                        cameraMode = CameraMode.OFF,
-                        flashEnabled = false,
-                        feedbackMessage = "Session expired — scan QR to re-pair",
+                    return@withLock null
+                }
+
+                val (session, seqNum) = alloc
+                try {
+                    val sendResult = client.sendImage(
+                        wifiNetwork = wifi,
+                        session = session,
+                        seqNum = seqNum,
+                        imageFlag = payload.frameFlag,
+                        compressedPlaintext = payload.bytes,
                     )
-                    is ImageSendResult.Rejected -> state.copy(
-                        pendingCrop = null,
-                        cameraMode = returnCameraMode ?: state.cameraMode,
-                        flashEnabled = returnFlashEnabled,
-                        feedbackMessage = "Host rejected: ${sendResult.message}",
-                    )
-                    ImageSendResult.Unreachable -> state.copy(
-                        status = ConnectionStatus.Unreachable(session.host, "Unreachable"),
-                        pendingCrop = null,
-                        cameraMode = returnCameraMode ?: state.cameraMode,
-                        flashEnabled = returnFlashEnabled,
-                        feedbackMessage = "PC unreachable — check Wi-Fi or re-scan",
-                    )
+
+                    if (sendResult is ImageSendResult.SessionExpired) {
+                        sessionStore.clearSession()
+                    }
+
+                    _uiState.update { state ->
+                        LanClipStateTransitions.applySendResult(
+                            state = state,
+                            host = session.host,
+                            sendResult = sendResult,
+                            summaryNoun = summaryNoun,
+                            cropSourceForReturn = cropSourceForReturn,
+                        )
+                    }
+                    sendResult
+                } finally {
+                    session.wipeInMemory()
                 }
             }
         } finally {
             payload.wipe()
-            session.wipeInMemory()
         }
     }
 
     fun unpairDevice() {
         idleCloseJob?.cancel()
         idleCloseJob = null
+        cooldownJob?.cancel()
+        cooldownJob = null
+        refreshJob?.cancel()
+        refreshJob = null
         shareJob?.cancel()
         shareJob = null
         captureJob?.cancel()
         captureJob = null
+        cancelHardwareCaptureJobs()
+        queueWorkerJob?.cancel()
+        queueWorkerJob = null
+        captureQueue.drainAndWipe { it.wipe() }
         pairingJob?.cancel()
         pairingJob = null
         viewModelScope.launch {
@@ -703,6 +1042,9 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
                     flashEnabled = false,
                     pendingCrop = null,
                     isCapturing = false,
+                    isShutterCooldown = false,
+                    hardwareCapturesPending = 0,
+                    queuedUploadCount = 0,
                     isProcessingSharedImage = false,
                     lastCaptureSummary = null,
                     feedbackMessage = "Session keys wiped",
@@ -717,7 +1059,12 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
         idleCloseJob = viewModelScope.launch {
             delay(CAMERA_IDLE_TIMEOUT_MS)
             val st = _uiState.value
-            if (st.cameraMode != CameraMode.OFF && st.pendingCrop == null && !st.isCapturing) {
+            if (
+                st.cameraMode != CameraMode.OFF &&
+                st.pendingCrop == null &&
+                !st.isCapturing &&
+                st.hardwareCapturesPending == 0
+            ) {
                 closeCamera("Camera closed to save battery")
             }
         }

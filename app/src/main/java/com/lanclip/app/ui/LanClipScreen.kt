@@ -92,7 +92,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -110,9 +112,11 @@ import androidx.lifecycle.Observer
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.lanclip.app.camera.CameraXImagePayloadProvider
 import com.lanclip.app.camera.ImagePayloadProvider
+import com.lanclip.app.camera.MAX_CAPTURE_QUEUE_SIZE
 import com.lanclip.app.camera.NormalizedCropRect
 import com.lanclip.app.qr.QrPairingAnalyzer
 import java.util.Locale
+import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -121,6 +125,8 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.time.Duration.Companion.milliseconds
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asExecutor
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 
@@ -144,6 +150,7 @@ fun LanClipScreen(
     onQrInvalid: (String) -> Unit,
     onRefreshStatus: () -> Unit,
     onUnpair: () -> Unit,
+    captureExecutor: Executor = remember { Dispatchers.IO.asExecutor() },
 ) {
     val haptics = LocalHapticFeedback.current
 
@@ -177,6 +184,7 @@ fun LanClipScreen(
     } else {
         ActiveCameraContent(
             uiState = uiState,
+            captureExecutor = captureExecutor,
             onOpenQrScan = onOpenQrScan,
             onOpenCamera = onOpenCamera,
             onCloseCamera = onCloseCamera,
@@ -474,6 +482,10 @@ private fun StandbyHomeContent(
                 }
                 Spacer(modifier = Modifier.height(10.dp))
             } else {
+                if (uiState.totalPendingCaptures > 0) {
+                    QueueProgressPill(pendingCount = uiState.totalPendingCaptures)
+                    Spacer(modifier = Modifier.height(8.dp))
+                }
                 FeedbackBanner(message = uiState.feedbackMessage)
                 if (uiState.feedbackMessage != null) {
                     Spacer(modifier = Modifier.height(10.dp))
@@ -602,6 +614,7 @@ private fun StandbyHomeContent(
 @Composable
 private fun ActiveCameraContent(
     uiState: LanClipUiState,
+    captureExecutor: Executor,
     onOpenQrScan: () -> Unit,
     onOpenCamera: () -> Unit,
     onCloseCamera: () -> Unit,
@@ -617,10 +630,15 @@ private fun ActiveCameraContent(
         onCloseCamera()
     }
 
+    val haptics = LocalHapticFeedback.current
     val isScanningQr = uiState.cameraMode == CameraMode.QR_SCAN
     val shutterFlashAlpha = remember { Animatable(0f) }
+    val shutterBounceScale = remember { Animatable(1f) }
     LaunchedEffect(uiState.shutterFlashTick) {
         if (uiState.shutterFlashTick > 0L) {
+            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            shutterBounceScale.snapTo(0.90f)
+            shutterBounceScale.animateTo(1f, animationSpec = tween(durationMillis = 120))
             shutterFlashAlpha.snapTo(0.65f)
             shutterFlashAlpha.animateTo(0f, animationSpec = tween(durationMillis = 180))
         }
@@ -628,8 +646,7 @@ private fun ActiveCameraContent(
 
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    val captureExecutor = remember { newNamedSingleThreadExecutor("lanclip-capture") }
-    val analysisExecutor = remember { newNamedSingleThreadExecutor("lanclip-qr-analysis") }
+    val analysisExecutor = remember { newNamedQrAnalysisExecutor() }
     val previewView = remember {
         PreviewView(context).apply {
             scaleType = PreviewView.ScaleType.FILL_CENTER
@@ -661,7 +678,6 @@ private fun ActiveCameraContent(
             imageCapture = null
             payloadProvider = null
             qrAnalyzer.close()
-            captureExecutor.shutdown()
             analysisExecutor.shutdown()
         }
     }
@@ -671,7 +687,7 @@ private fun ActiveCameraContent(
         var provider: ProcessCameraProvider? = null
         try {
             provider = ProcessCameraProvider.awaitInstance(context)
-            if (isDisposed.get() || captureExecutor.isShutdown || analysisExecutor.isShutdown) {
+            if (isDisposed.get() || analysisExecutor.isShutdown) {
                 provider.unbindAll()
                 return@LaunchedEffect
             }
@@ -739,7 +755,7 @@ private fun ActiveCameraContent(
                     .build()
 
                 val viewPort = previewView.awaitValidViewPort(requireThreeByFour = true)
-                if (isDisposed.get() || captureExecutor.isShutdown) {
+                if (isDisposed.get()) {
                     provider.unbindAll()
                     return@LaunchedEffect
                 }
@@ -963,6 +979,10 @@ private fun ActiveCameraContent(
                         if (uiState.feedbackMessage != null) {
                             Spacer(modifier = Modifier.height(8.dp))
                         }
+                        if (uiState.totalPendingCaptures > 0) {
+                            QueueProgressPill(pendingCount = uiState.totalPendingCaptures)
+                            Spacer(modifier = Modifier.height(8.dp))
+                        }
                         ZoomPill(
                             zoomRatio = zoomRatio,
                             canReset = canResetZoom && camera != null,
@@ -973,8 +993,11 @@ private fun ActiveCameraContent(
             }
 
             CameraCaptureDock(
-                shutterEnabled = !uiState.isCapturing && uiState.status is ConnectionStatus.Connected,
-                isCapturing = uiState.isCapturing,
+                isConnected = uiState.status is ConnectionStatus.Connected,
+                isBlockingCapturing = uiState.isCapturing,
+                isShutterCooldown = uiState.isShutterCooldown,
+                queuedCount = uiState.totalPendingCaptures,
+                shutterScale = shutterBounceScale.value,
                 flashEnabled = uiState.flashEnabled,
                 onCloseCamera = onCloseCamera,
                 onCapture = { onCapture(payloadProvider) },
@@ -1183,8 +1206,11 @@ private fun CameraTopBar(
 
 @Composable
 private fun CameraCaptureDock(
-    shutterEnabled: Boolean,
-    isCapturing: Boolean,
+    isConnected: Boolean,
+    isBlockingCapturing: Boolean,
+    isShutterCooldown: Boolean,
+    queuedCount: Int,
+    shutterScale: Float,
     flashEnabled: Boolean,
     onCloseCamera: () -> Unit,
     onCapture: () -> Unit,
@@ -1214,29 +1240,15 @@ private fun CameraCaptureDock(
             Text(text = "Close")
         }
 
-        Surface(
-            onClick = onCapture,
-            enabled = shutterEnabled,
-            shape = CircleShape,
-            color = if (shutterEnabled) Color.White else Color(0xFF475569),
-            modifier = Modifier
-                .size(78.dp)
-                .border(4.dp, Color(0xFF14B8A6), CircleShape)
-                .clip(CircleShape)
-                .semantics {
-                    contentDescription = "Capture and send photo"
-                },
-        ) {
-            Box(contentAlignment = Alignment.Center) {
-                if (isCapturing) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(34.dp),
-                        color = Color(0xFF0D9488),
-                        strokeWidth = 3.dp,
-                    )
-                }
-            }
-        }
+        ShutterButtonWithQueueGauge(
+            isConnected = isConnected,
+            isBlockingCapturing = isBlockingCapturing,
+            isShutterCooldown = isShutterCooldown,
+            queuedCount = queuedCount,
+            maxQueueSize = MAX_CAPTURE_QUEUE_SIZE,
+            shutterScale = shutterScale,
+            onCapture = onCapture,
+        )
 
         FilledTonalIconButton(
             onClick = onToggleFlash,
@@ -1249,6 +1261,127 @@ private fun CameraCaptureDock(
             Icon(
                 imageVector = if (flashEnabled) Icons.Rounded.FlashOn else Icons.Rounded.FlashOff,
                 contentDescription = "Toggle flash",
+            )
+        }
+    }
+}
+
+@Composable
+internal fun ShutterButtonWithQueueGauge(
+    isConnected: Boolean,
+    isBlockingCapturing: Boolean,
+    isShutterCooldown: Boolean,
+    queuedCount: Int,
+    maxQueueSize: Int = MAX_CAPTURE_QUEUE_SIZE,
+    shutterScale: Float = 1f,
+    onCapture: () -> Unit,
+) {
+    val clampedQueued = queuedCount.coerceIn(0, maxQueueSize)
+    val queueFull = clampedQueued >= maxQueueSize
+    val shutterClickable = isConnected && !isBlockingCapturing && !isShutterCooldown && !queueFull
+
+    val centerColor = when {
+        !isConnected || queueFull -> Color(0xFF475569)
+        isShutterCooldown -> Color.White.copy(alpha = 0.55f)
+        else -> Color.White
+    }
+
+    Box(
+        modifier = Modifier
+            .size(84.dp)
+            .graphicsLayer {
+                scaleX = shutterScale
+                scaleY = shutterScale
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        // Segmented outer ring: each queued capture occupies 20% (72 deg) of the perimeter.
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val strokePx = 5.dp.toPx()
+            val inset = strokePx / 2f
+            val arcSize = androidx.compose.ui.geometry.Size(
+                width = size.width - strokePx,
+                height = size.height - strokePx,
+            )
+            val sweepPerSegment = 360f / maxQueueSize
+            val gapDegrees = 6f
+            val arcSweep = sweepPerSegment - gapDegrees
+            val activeColor = if (queueFull) Color(0xFFF59E0B) else Color(0xFF14B8A6)
+            val trackColor = Color(0xFF334155)
+
+            for (slot in 0 until maxQueueSize) {
+                val startAngle = -90f + slot * sweepPerSegment + (gapDegrees / 2f)
+                drawArc(
+                    color = if (slot < clampedQueued) activeColor else trackColor,
+                    startAngle = startAngle,
+                    sweepAngle = arcSweep,
+                    useCenter = false,
+                    topLeft = Offset(inset, inset),
+                    size = arcSize,
+                    style = Stroke(width = strokePx, cap = StrokeCap.Round),
+                )
+            }
+        }
+
+        Surface(
+            onClick = onCapture,
+            enabled = shutterClickable,
+            shape = CircleShape,
+            color = centerColor,
+            modifier = Modifier
+                .size(64.dp)
+                .clip(CircleShape)
+                .semantics {
+                    contentDescription = "Capture and send photo, queue $clampedQueued of $maxQueueSize"
+                },
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                if (isBlockingCapturing) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(28.dp),
+                        color = Color(0xFF0D9488),
+                        strokeWidth = 3.dp,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun QueueProgressPill(
+    pendingCount: Int,
+) {
+    val maxCount = MAX_CAPTURE_QUEUE_SIZE
+    val isFull = pendingCount >= maxCount
+    val label = if (isFull) {
+        "Queue full ($pendingCount/$maxCount) — sending..."
+    } else {
+        "Sending queue • $pendingCount/$maxCount"
+    }
+    Surface(
+        color = Color(0xDD0F172A),
+        shape = RoundedCornerShape(20.dp),
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (isFull) Color(0xFFF59E0B) else Color(0xFF1E293B),
+        ),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(14.dp),
+                strokeWidth = 2.dp,
+                color = if (isFull) Color(0xFFF59E0B) else Color(0xFF2DD4BF),
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = label,
+                color = Color.White,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.Medium,
             )
         }
     }
@@ -1270,9 +1403,9 @@ internal fun isThreeByFourViewport(widthPx: Int, heightPx: Int): Boolean {
     return abs(widthPx * 4 - heightPx * 3) <= 8
 }
 
-private fun newNamedSingleThreadExecutor(threadName: String) =
+private fun newNamedQrAnalysisExecutor() =
     Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, threadName).apply {
+        Thread(runnable, "lanclip-qr-analysis").apply {
             isDaemon = true
         }
     }

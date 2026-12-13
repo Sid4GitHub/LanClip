@@ -1,5 +1,6 @@
 package com.lanclip.app
 
+import com.lanclip.app.network.ImageSendResult
 import com.lanclip.app.ui.CameraMode
 import com.lanclip.app.ui.ConnectionStatus
 import com.lanclip.app.ui.CropSource
@@ -21,6 +22,8 @@ class LanClipStateTest {
         val initial = LanClipUiState()
         assertEquals(CameraMode.OFF, initial.cameraMode)
         assertFalse(initial.flashEnabled)
+        assertFalse(initial.isShutterCooldown)
+        assertEquals(0, initial.totalPendingCaptures)
         assertFalse(initial.cropAfterCameraCapture)
         assertFalse(initial.cropAfterGalleryShare)
         assertNull(initial.pendingCrop)
@@ -39,15 +42,20 @@ class LanClipStateTest {
     }
 
     @Test
-    fun closeCameraResetsModeAndFlash() {
+    fun closeCameraResetsModeFlashAndCooldown() {
         val active = LanClipUiState(
             status = ConnectionStatus.Connected("SIDDHARTHA", "copy_only"),
             cameraMode = CameraMode.CAPTURE,
             flashEnabled = true,
+            isShutterCooldown = true,
+            queuedUploadCount = 3,
         )
         val closed = LanClipStateTransitions.closeCamera(active, "Camera closed to save battery")
         assertEquals(CameraMode.OFF, closed.cameraMode)
         assertFalse(closed.flashEnabled)
+        assertFalse(closed.isShutterCooldown)
+        // Background queue remains intact when closing camera.
+        assertEquals(3, closed.queuedUploadCount)
         assertEquals("Camera closed to save battery", closed.feedbackMessage)
     }
 
@@ -80,6 +88,67 @@ class LanClipStateTest {
             CameraMode.OFF,
             LanClipStateTransitions.cameraModeAfterCropCancel(CropSource.CAMERA, ConnectionStatus.Unpaired),
         )
+    }
+
+    @Test
+    fun totalPendingCapturesSumsHardwareAndQueuedUploads() {
+        val state = LanClipUiState(
+            hardwareCapturesPending = 2,
+            queuedUploadCount = 3,
+        )
+        assertEquals(5, state.totalPendingCaptures)
+    }
+
+    @Test
+    fun backgroundSendOutcomePreservesActiveCropUnlessSessionExpiredOrCropConfirm() {
+        assertFalse(
+            LanClipStateTransitions.shouldClearPendingCrop(
+                cropSourceForReturn = null,
+                sendResult = ImageSendResult.Success("copied", 500),
+            ),
+        )
+        assertFalse(
+            LanClipStateTransitions.shouldClearPendingCrop(
+                cropSourceForReturn = null,
+                sendResult = ImageSendResult.Unreachable,
+            ),
+        )
+        assertFalse(
+            LanClipStateTransitions.shouldClearPendingCrop(
+                cropSourceForReturn = null,
+                sendResult = ImageSendResult.Rejected("Disabled"),
+            ),
+        )
+        assertTrue(
+            LanClipStateTransitions.shouldClearPendingCrop(
+                cropSourceForReturn = null,
+                sendResult = ImageSendResult.SessionExpired,
+            ),
+        )
+        assertTrue(
+            LanClipStateTransitions.shouldClearPendingCrop(
+                cropSourceForReturn = CropSource.CAMERA,
+                sendResult = ImageSendResult.Success("pasted", null),
+            ),
+        )
+
+        val base = LanClipUiState(
+            status = ConnectionStatus.Connected("SIDDHARTHA", "copy_only"),
+            cameraMode = CameraMode.CAPTURE,
+            flashEnabled = true,
+        )
+        val afterQueuedSuccess = LanClipStateTransitions.applySendResult(
+            state = base,
+            host = "SIDDHARTHA",
+            sendResult = ImageSendResult.Success("pasted", 400),
+            summaryNoun = "snap",
+            cropSourceForReturn = null,
+        )
+        assertEquals(CameraMode.CAPTURE, afterQueuedSuccess.cameraMode)
+        assertTrue(afterQueuedSuccess.flashEnabled)
+        assertEquals(400, afterQueuedSuccess.maxImageKb)
+        assertEquals("Pasted to PC", afterQueuedSuccess.feedbackMessage)
+        assertEquals(1L, afterQueuedSuccess.captureSuccessTick)
     }
 
     @Test
