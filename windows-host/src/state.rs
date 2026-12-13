@@ -139,7 +139,7 @@ pub struct AppState {
     pub bound_ip: Ipv4Addr,
     pub netmask: Ipv4Addr,
     pub bound_port: u16,
-    pub ui_tx: Option<mpsc::UnboundedSender<UiCommand>>,
+    pub ui_tx: Option<mpsc::Sender<UiCommand>>,
     pub mac_resolver: Arc<dyn MacResolver>,
 }
 
@@ -154,7 +154,7 @@ impl AppState {
 
     pub fn send_ui(&self, cmd: UiCommand) {
         if let Some(tx) = &self.ui_tx {
-            let _ = tx.send(cmd);
+            let _ = tx.try_send(cmd);
         }
     }
 

@@ -22,11 +22,15 @@ class QrPairingAnalyzer(
         private const val INVALID_FEEDBACK_COOLDOWN_MS = 1500L
     }
 
-    private val scanner = BarcodeScanning.getClient(
-        BarcodeScannerOptions.Builder()
-            .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
-            .build()
-    )
+    private val scannerInitialized = AtomicBoolean(false)
+    private val scanner by lazy {
+        scannerInitialized.set(true)
+        BarcodeScanning.getClient(
+            BarcodeScannerOptions.Builder()
+                .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
+                .build(),
+        )
+    }
     private val handled = AtomicBoolean(false)
     private val closed = AtomicBoolean(false)
     private val lastInvalidAtMs = AtomicLong(0L)
@@ -36,7 +40,7 @@ class QrPairingAnalyzer(
     }
 
     fun close() {
-        if (closed.compareAndSet(false, true)) {
+        if (closed.compareAndSet(false, true) && scannerInitialized.get()) {
             scanner.close()
         }
     }

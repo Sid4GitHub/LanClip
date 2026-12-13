@@ -25,6 +25,8 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, RwLock};
 use tracing_subscriber::fmt::writer::MakeWriter;
 use tracing_subscriber::EnvFilter;
+use windows::core::PCWSTR;
+use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
 
 use crate::network::{select_lan_adapter, WindowsMacResolver};
 use crate::persistence::{app_data_dir, load_prefs, load_session};
@@ -34,15 +36,21 @@ use crate::state::{AppState, OperatingMode, PairingState, UiCommand, DEFAULT_POR
 use crate::tray::{create_wake_window, post_wake, run_tray_loop};
 
 const MAX_LOG_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const UI_CHANNEL_CAPACITY: usize = 64;
 
 struct SizeBoundedLogWriter {
     path: PathBuf,
     backup_path: PathBuf,
-    file: Mutex<File>,
+    max_bytes: u64,
+    file: Mutex<Option<File>>,
 }
 
 impl SizeBoundedLogWriter {
     fn new(path: PathBuf) -> Result<Self> {
+        Self::new_with_limit(path, MAX_LOG_FILE_BYTES)
+    }
+
+    fn new_with_limit(path: PathBuf, max_bytes: u64) -> Result<Self> {
         let backup_path = path.with_extension("log.1");
         let file = OpenOptions::new()
             .create(true)
@@ -52,27 +60,36 @@ impl SizeBoundedLogWriter {
         Ok(Self {
             path,
             backup_path,
-            file: Mutex::new(file),
+            max_bytes: max_bytes.max(1024),
+            file: Mutex::new(Some(file)),
         })
     }
 
     fn write_bytes(&self, buf: &[u8]) -> std::io::Result<usize> {
-        let mut guard = self.file.lock().unwrap();
-        if let Ok(meta) = guard.metadata() {
-            if meta.len() >= MAX_LOG_FILE_BYTES {
-                drop(guard);
-                let _ = fs::rename(&self.path, &self.backup_path);
-                let new_file = OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .truncate(true)
-                    .open(&self.path)?;
-                let mut g = self.file.lock().unwrap();
-                *g = new_file;
-                return g.write(buf);
-            }
+        let mut guard = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        let should_rotate = guard
+            .as_ref()
+            .and_then(|f| f.metadata().ok())
+            .is_some_and(|meta| meta.len() >= self.max_bytes);
+
+        if should_rotate {
+            // Close the active Win32 file handle while holding the mutex before renaming.
+            *guard = None;
+            let _ = fs::remove_file(&self.backup_path);
+            let _ = fs::rename(&self.path, &self.backup_path);
+            let reopened = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&self.path)?;
+            *guard = Some(reopened);
         }
-        guard.write(buf)
+
+        if let Some(file) = guard.as_mut() {
+            file.write(buf)
+        } else {
+            Ok(0)
+        }
     }
 }
 
@@ -128,7 +145,29 @@ fn computer_name() -> String {
         .unwrap_or_else(|| "WINDOWS-PC".to_string())
 }
 
-fn main() -> Result<()> {
+fn show_startup_error(message: &str) {
+    let title: Vec<u16> = "LanClip — Startup Error\0".encode_utf16().collect();
+    let body_text = format!("{message}\0");
+    let body: Vec<u16> = body_text.encode_utf16().collect();
+    unsafe {
+        let _ = MessageBoxW(
+            None,
+            PCWSTR(body.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+fn main() {
+    if let Err(err) = run_app() {
+        tracing::error!(error = %err, "LanClip Windows host failed to start");
+        show_startup_error(&format!("LanClip could not start:\n\n{err:#}"));
+        std::process::exit(1);
+    }
+}
+
+fn run_app() -> Result<()> {
     let _ = init_logging();
     tracing::info!("Starting LanClip Windows host");
 
@@ -164,8 +203,8 @@ fn main() -> Result<()> {
 
     let wake_hwnd = create_wake_window()?;
     let wake_raw = wake_hwnd.0 as isize;
-    let (ui_tx, ui_rx) = mpsc::unbounded_channel::<UiCommand>();
-    let (proxy_tx, mut proxy_rx) = mpsc::unbounded_channel::<UiCommand>();
+    let (ui_tx, ui_rx) = mpsc::channel::<UiCommand>(UI_CHANNEL_CAPACITY);
+    let (proxy_tx, mut proxy_rx) = mpsc::channel::<UiCommand>(UI_CHANNEL_CAPACITY);
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -202,10 +241,10 @@ fn main() -> Result<()> {
         mac_resolver: Arc::new(WindowsMacResolver),
     }));
 
-    // Forward UI commands and wake the Win32 GetMessageW loop immediately.
+    // Forward UI commands via bounded queue and wake the Win32 GetMessageW loop immediately.
     rt.spawn(async move {
         while let Some(cmd) = proxy_rx.recv().await {
-            let _ = ui_tx.send(cmd);
+            let _ = ui_tx.try_send(cmd);
             post_wake(windows::Win32::Foundation::HWND(wake_raw as *mut _));
         }
     });
@@ -230,4 +269,34 @@ fn main() -> Result<()> {
 
     rt.shutdown_timeout(Duration::from_secs(2));
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn size_bounded_log_writer_rotates_cleanly_without_handle_lock() {
+        let dir = std::env::temp_dir().join(format!("lanclip_log_rotate_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let log_path = dir.join("lanclip.log");
+        let backup_path = log_path.with_extension("log.1");
+        let writer = SizeBoundedLogWriter::new_with_limit(log_path.clone(), 1024).unwrap();
+
+        let chunk = vec![b'A'; 600];
+        writer.write_bytes(&chunk).unwrap();
+        writer.write_bytes(&chunk).unwrap();
+        assert!(!backup_path.exists());
+
+        // Next write sees size >= 1024, closes handle, rotates to .log.1, and writes fresh file.
+        writer.write_bytes(b"fresh-line\n").unwrap();
+        assert!(backup_path.exists());
+        assert_eq!(fs::read_to_string(&log_path).unwrap(), "fresh-line\n");
+        assert_eq!(fs::metadata(&backup_path).unwrap().len(), 1200);
+
+        drop(writer);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -17,6 +17,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
@@ -45,7 +46,7 @@ class MainActivity : ComponentActivity() {
                         PackageManager.PERMISSION_GRANTED
                 )
             }
-            var pendingCameraMode by remember { mutableStateOf<CameraMode?>(null) }
+            var pendingCameraModeName by rememberSaveable { mutableStateOf<String?>(null) }
             var permissionDenied by remember { mutableStateOf(false) }
 
             val permissionLauncher = rememberLauncherForActivityResult(
@@ -53,8 +54,10 @@ class MainActivity : ComponentActivity() {
                 onResult = { granted ->
                     hasCameraPermission = granted
                     permissionDenied = !granted
-                    val requested = pendingCameraMode
-                    pendingCameraMode = null
+                    val requested = pendingCameraModeName?.let { name ->
+                        CameraMode.entries.firstOrNull { it.name == name }
+                    }
+                    pendingCameraModeName = null
                     if (granted) {
                         when (requested) {
                             CameraMode.CAPTURE -> viewModel.openCamera()
@@ -73,7 +76,7 @@ class MainActivity : ComponentActivity() {
                         CameraMode.OFF -> viewModel.closeCamera()
                     }
                 } else {
-                    pendingCameraMode = targetMode
+                    pendingCameraModeName = targetMode.name
                     permissionLauncher.launch(Manifest.permission.CAMERA)
                 }
             }
@@ -111,6 +114,7 @@ class MainActivity : ComponentActivity() {
                     onOpenCamera = { launchWithCameraPermission(CameraMode.CAPTURE) },
                     onOpenQrScan = { launchWithCameraPermission(CameraMode.QR_SCAN) },
                     onCloseCamera = { viewModel.closeCamera() },
+                    onCameraError = { msg -> viewModel.closeCamera(msg) },
                     onCameraInteraction = viewModel::onCameraInteraction,
                     onToggleFlash = viewModel::toggleFlash,
                     onCapture = viewModel::captureAndSend,

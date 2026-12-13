@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.ImageFormat
 import android.graphics.Matrix
+import android.graphics.Rect
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
@@ -22,8 +23,6 @@ class CameraXImagePayloadProvider(
 
     companion object {
         const val ORIGINAL_MAX_EDGE_PX = ImagePayloadEncoder.ORIGINAL_MAX_EDGE_PX
-        const val ORIGINAL_JPEG_QUALITY = ImagePayloadEncoder.ORIGINAL_JPEG_QUALITY
-        const val MIN_SCALED_EDGE_PX = ImagePayloadEncoder.MIN_SCALED_EDGE_PX
 
         fun targetMaxEdgeForKb(maxKb: Int): Int = ImagePayloadEncoder.targetMaxEdgeForKb(maxKb)
 
@@ -41,35 +40,62 @@ class CameraXImagePayloadProvider(
     override suspend fun captureImage(maxImageKb: Int?): ImagePayload {
         val rawCapture = takePictureInMemory()
         val decodeTargetEdge = maxImageKb?.let { targetMaxEdgeForKb(it) } ?: ORIGINAL_MAX_EDGE_PX
-        return withContext(Dispatchers.Default) {
-            val upright = decodeToUprightBitmap(rawCapture, decodeTargetEdge)
-            try {
-                ImagePayloadEncoder.encodeBitmap(upright, maxImageKb = maxImageKb)
-            } finally {
-                if (!upright.isRecycled) {
-                    upright.recycle()
+        return try {
+            withContext(Dispatchers.Default) {
+                val upright = decodeToUprightBitmap(rawCapture, decodeTargetEdge)
+                try {
+                    ImagePayloadEncoder.encodeBitmap(upright, maxImageKb = maxImageKb)
+                } finally {
+                    if (!upright.isRecycled) {
+                        upright.recycle()
+                    }
                 }
             }
+        } finally {
+            rawCapture.wipeCompressed()
+            rawCapture.recycleFallbackIfUnused()
         }
     }
 
     override suspend fun captureBitmapForCrop(): Bitmap {
         val rawCapture = takePictureInMemory()
-        return withContext(Dispatchers.Default) {
-            val upright = decodeToUprightBitmap(rawCapture, ORIGINAL_MAX_EDGE_PX)
-            val scaled = ImagePayloadEncoder.scaleBitmapToMaxEdge(upright, ORIGINAL_MAX_EDGE_PX)
-            if (scaled !== upright && !upright.isRecycled) {
-                upright.recycle()
+        var handedOff = false
+        return try {
+            withContext(Dispatchers.Default) {
+                val upright = decodeToUprightBitmap(rawCapture, ORIGINAL_MAX_EDGE_PX)
+                val scaled = ImagePayloadEncoder.scaleBitmapToMaxEdge(upright, ORIGINAL_MAX_EDGE_PX)
+                if (scaled !== upright && !upright.isRecycled) {
+                    upright.recycle()
+                }
+                handedOff = true
+                scaled
             }
-            scaled
+        } finally {
+            rawCapture.wipeCompressed()
+            if (!handedOff) {
+                rawCapture.recycleFallbackIfUnused()
+            }
         }
     }
 
-    private data class RawCapturedFrame(
+    private class RawCapturedFrame(
         val jpegBytes: ByteArray?,
         val fallbackBitmap: Bitmap?,
         val rotationDegrees: Int,
-    )
+        val cropRect: Rect,
+        val proxyWidth: Int,
+        val proxyHeight: Int,
+    ) {
+        fun wipeCompressed() {
+            jpegBytes?.let { Arrays.fill(it, 0.toByte()) }
+        }
+
+        fun recycleFallbackIfUnused() {
+            if (fallbackBitmap != null && !fallbackBitmap.isRecycled) {
+                fallbackBitmap.recycle()
+            }
+        }
+    }
 
     private suspend fun takePictureInMemory(): RawCapturedFrame =
         suspendCancellableCoroutine { cont ->
@@ -80,14 +106,17 @@ class CameraXImagePayloadProvider(
                         try {
                             if (!cont.isActive) return
                             val rotation = image.imageInfo.rotationDegrees
+                            val cropRect = Rect(image.cropRect)
+                            val proxyW = image.width
+                            val proxyH = image.height
                             if (image.format == ImageFormat.JPEG && image.planes.isNotEmpty()) {
                                 val buf = image.planes[0].buffer
                                 val bytes = ByteArray(buf.remaining())
-                                buf.get(bytes)
-                                cont.resume(RawCapturedFrame(bytes, null, rotation))
+                                buf[bytes]
+                                cont.resume(RawCapturedFrame(bytes, null, rotation, cropRect, proxyW, proxyH))
                             } else {
                                 val bmp = image.toBitmap()
-                                cont.resume(RawCapturedFrame(null, bmp, rotation))
+                                cont.resume(RawCapturedFrame(null, bmp, rotation, cropRect, proxyW, proxyH))
                             }
                         } catch (t: Throwable) {
                             if (cont.isActive) {
@@ -109,6 +138,7 @@ class CameraXImagePayloadProvider(
 
     private fun decodeToUprightBitmap(raw: RawCapturedFrame, decodeTargetEdge: Int): Bitmap {
         var decoded: Bitmap? = raw.fallbackBitmap
+        var cropped: Bitmap? = null
         try {
             if (decoded == null && raw.jpegBytes != null) {
                 try {
@@ -129,18 +159,56 @@ class CameraXImagePayloadProvider(
             }
 
             val base = decoded ?: error("Captured frame was empty")
-            return if (raw.rotationDegrees != 0) {
-                val matrix = Matrix().apply { postRotate(raw.rotationDegrees.toFloat()) }
-                val rotated = Bitmap.createBitmap(base, 0, 0, base.width, base.height, matrix, true)
-                if (rotated !== base && !base.isRecycled) {
-                    base.recycle()
+
+            val viewportCrop = CropGeometry.normalizeCapturedCropRect(
+                cropLeft = raw.cropRect.left,
+                cropTop = raw.cropRect.top,
+                cropRight = raw.cropRect.right,
+                cropBottom = raw.cropRect.bottom,
+                proxyWidth = raw.proxyWidth,
+                proxyHeight = raw.proxyHeight,
+                targetWidth = base.width,
+                targetHeight = base.height,
+            )
+            val croppedBase = if (viewportCrop != null) {
+                Bitmap.createBitmap(
+                    base,
+                    viewportCrop.left,
+                    viewportCrop.top,
+                    viewportCrop.width,
+                    viewportCrop.height,
+                ).also {
+                    cropped = it
+                    if (it !== base && !base.isRecycled) {
+                        base.recycle()
+                        decoded = null
+                    }
                 }
-                rotated
             } else {
                 base
             }
+
+            return if (raw.rotationDegrees != 0) {
+                val matrix = Matrix().apply { postRotate(raw.rotationDegrees.toFloat()) }
+                val rotated = Bitmap.createBitmap(
+                    croppedBase,
+                    0,
+                    0,
+                    croppedBase.width,
+                    croppedBase.height,
+                    matrix,
+                    true,
+                )
+                if (rotated !== croppedBase && !croppedBase.isRecycled) {
+                    croppedBase.recycle()
+                }
+                rotated
+            } else {
+                croppedBase
+            }
         } catch (t: Throwable) {
             raw.jpegBytes?.let { Arrays.fill(it, 0.toByte()) }
+            cropped?.takeIf { !it.isRecycled }?.recycle()
             decoded?.takeIf { !it.isRecycled }?.recycle()
             throw t
         }

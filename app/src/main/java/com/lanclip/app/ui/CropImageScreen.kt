@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.RotateLeft
 import androidx.compose.material.icons.automirrored.rounded.RotateRight
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Close
@@ -84,7 +85,7 @@ fun CropImageScreen(
         imageBitmap.height,
         rotationDegrees,
     )
-    val canReset = !cropRect.isFull || rotationDegrees != 0
+    val canReset = (!cropRect.isFull) || (rotationDegrees != 0)
 
     val density = LocalDensity.current
     val cornerHitRadiusPx = with(density) { 30.dp.toPx() }
@@ -329,38 +330,74 @@ fun CropImageScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                val pxRect = cropRect.toPixelRect(effWidth, effHeight)
+                val (pxW, pxH) = cropRect.toPixelRect(effWidth, effHeight).let { it.width to it.height }
                 Text(
-                    text = "${pxRect.width} × ${pxRect.height} px • ${rotationDegrees}°",
+                    text = "$pxW × $pxH px • ${rotationDegrees}°",
                     color = Color(0xFF94A3B8),
                     style = MaterialTheme.typography.bodySmall,
                 )
 
-                FilledTonalButton(
-                    onClick = {
-                        rotationDegrees = (rotationDegrees + 90) % 360
-                        cropRect = cropRect.rotate90Clockwise()
-                    },
-                    enabled = !isSending,
-                    shape = RoundedCornerShape(20.dp),
-                    colors = ButtonDefaults.filledTonalButtonColors(
-                        containerColor = Color(0xFF1E293B),
-                        contentColor = Color(0xFF5EEAD4),
-                    ),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                    modifier = Modifier.height(38.dp),
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.RotateRight,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp),
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = "Rotate 90°",
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.SemiBold,
-                    )
+                    FilledTonalButton(
+                        onClick = {
+                            rotationDegrees = (rotationDegrees + 270) % 360
+                            cropRect = cropRect.rotate90CounterClockwise()
+                        },
+                        enabled = !isSending,
+                        shape = RoundedCornerShape(20.dp),
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = Color(0xFF1E293B),
+                            contentColor = Color(0xFF5EEAD4),
+                        ),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        modifier = Modifier
+                            .height(38.dp)
+                            .semantics { contentDescription = "Rotate 90 degrees counter-clockwise" },
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.RotateLeft,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = "-90°",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+
+                    FilledTonalButton(
+                        onClick = {
+                            rotationDegrees = (rotationDegrees + 90) % 360
+                            cropRect = cropRect.rotate90Clockwise()
+                        },
+                        enabled = !isSending,
+                        shape = RoundedCornerShape(20.dp),
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = Color(0xFF1E293B),
+                            contentColor = Color(0xFF5EEAD4),
+                        ),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        modifier = Modifier
+                            .height(38.dp)
+                            .semantics { contentDescription = "Rotate 90 degrees clockwise" },
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.RotateRight,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = "+90°",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
                 }
             }
 
@@ -482,18 +519,23 @@ private fun hitTestCropHandle(
     val inVerticalRange = touch.y >= cTop - edgeRadiusPx && touch.y <= cBottom + edgeRadiusPx
     val inHorizontalRange = touch.x >= cLeft - edgeRadiusPx && touch.x <= cRight + edgeRadiusPx
 
-    val edges = buildList {
-        if (inVerticalRange) {
-            add(CropDragHandle.LEFT_EDGE to abs(touch.x - cLeft))
-            add(CropDragHandle.RIGHT_EDGE to abs(touch.x - cRight))
-        }
-        if (inHorizontalRange) {
-            add(CropDragHandle.TOP_EDGE to abs(touch.y - cTop))
-            add(CropDragHandle.BOTTOM_EDGE to abs(touch.y - cBottom))
+    var bestEdge = CropDragHandle.NONE
+    var bestEdgeDist = Float.MAX_VALUE
+    fun considerEdge(handle: CropDragHandle, dist: Float) {
+        if (dist <= edgeRadiusPx && dist < bestEdgeDist) {
+            bestEdgeDist = dist
+            bestEdge = handle
         }
     }
-    val bestEdge = edges.filter { it.second <= edgeRadiusPx }.minByOrNull { it.second }
-    if (bestEdge != null) return bestEdge.first
+    if (inVerticalRange) {
+        considerEdge(CropDragHandle.LEFT_EDGE, abs(touch.x - cLeft))
+        considerEdge(CropDragHandle.RIGHT_EDGE, abs(touch.x - cRight))
+    }
+    if (inHorizontalRange) {
+        considerEdge(CropDragHandle.TOP_EDGE, abs(touch.y - cTop))
+        considerEdge(CropDragHandle.BOTTOM_EDGE, abs(touch.y - cBottom))
+    }
+    if (bestEdge != CropDragHandle.NONE) return bestEdge
 
     if (touch.x in cLeft..cRight && touch.y in cTop..cBottom) {
         return CropDragHandle.MOVE

@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Matrix
+import android.graphics.Paint
 import androidx.exifinterface.media.ExifInterface
 import androidx.core.graphics.createBitmap
 import androidx.core.graphics.scale
@@ -116,7 +117,34 @@ object ImagePayloadEncoder {
                 source
             }
 
-            val working = if (deg != 0) {
+            val opaque = if (croppedUnrotated.hasAlpha()) {
+                val (outW, outH) = CropGeometry.rotatedDimensions(
+                    croppedUnrotated.width,
+                    croppedUnrotated.height,
+                    deg,
+                )
+                val whiteBg = createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+                val canvas = Canvas(whiteBg)
+                canvas.drawColor(Color.WHITE)
+                if (deg != 0) {
+                    val matrix = Matrix().apply {
+                        postRotate(deg.toFloat())
+                        when (deg) {
+                            90 -> postTranslate(croppedUnrotated.height.toFloat(), 0f)
+                            180 -> postTranslate(
+                                croppedUnrotated.width.toFloat(),
+                                croppedUnrotated.height.toFloat(),
+                            )
+                            270 -> postTranslate(0f, croppedUnrotated.width.toFloat())
+                        }
+                    }
+                    canvas.drawBitmap(croppedUnrotated, matrix, Paint(Paint.FILTER_BITMAP_FLAG))
+                } else {
+                    canvas.drawBitmap(croppedUnrotated, 0f, 0f, null)
+                }
+                flattened = whiteBg
+                whiteBg
+            } else if (deg != 0) {
                 val matrix = Matrix().apply { postRotate(deg.toFloat()) }
                 val outBmp = Bitmap.createBitmap(
                     croppedUnrotated,
@@ -133,18 +161,6 @@ object ImagePayloadEncoder {
                 outBmp
             } else {
                 croppedUnrotated
-            }
-
-            val opaque = if (working.hasAlpha()) {
-                val whiteBg = createBitmap(working.width, working.height, Bitmap.Config.ARGB_8888)
-                Canvas(whiteBg).apply {
-                    drawColor(Color.WHITE)
-                    drawBitmap(working, 0f, 0f, null)
-                }
-                flattened = whiteBg
-                whiteBg
-            } else {
-                working
             }
 
             val longest = max(opaque.width, opaque.height)

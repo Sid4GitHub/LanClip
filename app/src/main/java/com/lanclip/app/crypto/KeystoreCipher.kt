@@ -2,6 +2,7 @@ package com.lanclip.app.crypto
 
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import java.security.GeneralSecurityException
 import java.security.KeyStore
 import java.util.Arrays
 import java.util.Base64
@@ -20,16 +21,24 @@ object KeystoreCipher {
     private const val IV_LEN_BYTES = 12
     private const val TAG_LEN_BITS = 128
 
-    private fun getOrCreateKey(): SecretKey {
+    private val keystoreLock = Any()
+
+    private fun getOrCreateKey(forceRegenerate: Boolean = false): SecretKey = synchronized(keystoreLock) {
         val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
-        val existing = ks.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry
-        if (existing != null) {
-            return existing.secretKey
+        if (forceRegenerate) {
+            if (ks.containsAlias(KEY_ALIAS)) {
+                ks.deleteEntry(KEY_ALIAS)
+            }
+        } else {
+            val existing = ks.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry
+            if (existing != null) {
+                return existing.secretKey
+            }
         }
         val keyGen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER)
         val spec = KeyGenParameterSpec.Builder(
             KEY_ALIAS,
-            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
         )
             .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
             .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
@@ -40,12 +49,23 @@ object KeystoreCipher {
         return keyGen.generateKey()
     }
 
+    private fun createEncryptCipher(): Cipher {
+        return try {
+            Cipher.getInstance(TRANSFORMATION).apply {
+                init(Cipher.ENCRYPT_MODE, getOrCreateKey(forceRegenerate = false))
+            }
+        } catch (_: GeneralSecurityException) {
+            // Recover once if the OS invalidated or corrupted an older hardware-backed alias.
+            Cipher.getInstance(TRANSFORMATION).apply {
+                init(Cipher.ENCRYPT_MODE, getOrCreateKey(forceRegenerate = true))
+            }
+        }
+    }
+
     fun encrypt(plaintextUtf8: String): String {
         val plainBytes = plaintextUtf8.toByteArray(Charsets.UTF_8)
         return try {
-            val cipher = Cipher.getInstance(TRANSFORMATION).apply {
-                init(Cipher.ENCRYPT_MODE, getOrCreateKey())
-            }
+            val cipher = createEncryptCipher()
             val iv = cipher.iv
             val ciphertext = cipher.doFinal(plainBytes)
             val combined = ByteArray(iv.size + ciphertext.size)

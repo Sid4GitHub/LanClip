@@ -43,6 +43,13 @@ data class NormalizedCropRect(
         bottom = right.coerceIn(0f, 1f),
     )
 
+    fun rotate90CounterClockwise(): NormalizedCropRect = NormalizedCropRect(
+        left = top.coerceIn(0f, 1f),
+        top = (1f - right).coerceIn(0f, 1f),
+        right = bottom.coerceIn(0f, 1f),
+        bottom = (1f - left).coerceIn(0f, 1f),
+    )
+
     companion object {
         val FULL = NormalizedCropRect(0f, 0f, 1f, 1f)
     }
@@ -72,9 +79,8 @@ object CropGeometry {
     const val MIN_CROP_FRACTION = 0.08f
 
     fun normalizeRotationDegrees(degrees: Int): Int {
-        val mod = ((degrees % 360) + 360) % 360
-        return when (mod) {
-            90, 180, 270 -> mod
+        return when (((degrees % 360) + 360) % 360) {
+            90, 180, 270 -> ((degrees % 360) + 360) % 360
             else -> 0
         }
     }
@@ -97,8 +103,7 @@ object CropGeometry {
     ): PixelCropRect {
         val w = sourceWidth.coerceAtLeast(1)
         val h = sourceHeight.coerceAtLeast(1)
-        val deg = normalizeRotationDegrees(rotationDegrees)
-        val raw = when (deg) {
+        val raw = when (normalizeRotationDegrees(rotationDegrees)) {
             90 -> PixelCropRect(
                 left = rotatedRect.top,
                 top = h - (rotatedRect.left + rotatedRect.width),
@@ -124,6 +129,46 @@ object CropGeometry {
         val clampedW = raw.width.coerceIn(1, w - clampedLeft)
         val clampedH = raw.height.coerceIn(1, h - clampedTop)
         return PixelCropRect(clampedLeft, clampedTop, clampedW, clampedH)
+    }
+
+    /**
+     * Maps CameraX `ImageProxy.cropRect` (in [proxyWidth] x [proxyHeight] coordinates) onto an
+     * optionally subsampled decoded bitmap ([targetWidth] x [targetHeight]). Returns null if the
+     * crop covers the entire frame or dimensions are invalid.
+     */
+    fun normalizeCapturedCropRect(
+        cropLeft: Int,
+        cropTop: Int,
+        cropRight: Int,
+        cropBottom: Int,
+        proxyWidth: Int,
+        proxyHeight: Int,
+        targetWidth: Int,
+        targetHeight: Int,
+    ): PixelCropRect? {
+        if (proxyWidth <= 0 || proxyHeight <= 0 || targetWidth <= 0 || targetHeight <= 0) {
+            return null
+        }
+        val cLeft = cropLeft.coerceIn(0, proxyWidth - 1)
+        val cTop = cropTop.coerceIn(0, proxyHeight - 1)
+        val cRight = cropRight.coerceIn(cLeft + 1, proxyWidth)
+        val cBottom = cropBottom.coerceIn(cTop + 1, proxyHeight)
+        if (cLeft == 0 && cTop == 0 && cRight == proxyWidth && cBottom == proxyHeight) {
+            return null
+        }
+
+        val scaleX = targetWidth.toFloat() / proxyWidth.toFloat()
+        val scaleY = targetHeight.toFloat() / proxyHeight.toFloat()
+        val tLeft = (cLeft * scaleX).roundToInt().coerceIn(0, targetWidth - 1)
+        val tTop = (cTop * scaleY).roundToInt().coerceIn(0, targetHeight - 1)
+        val tRight = (cRight * scaleX).roundToInt().coerceIn(tLeft + 1, targetWidth)
+        val tBottom = (cBottom * scaleY).roundToInt().coerceIn(tTop + 1, targetHeight)
+        val tW = (tRight - tLeft).coerceAtLeast(1)
+        val tH = (tBottom - tTop).coerceAtLeast(1)
+        if (tLeft == 0 && tTop == 0 && tW == targetWidth && tH == targetHeight) {
+            return null
+        }
+        return PixelCropRect(tLeft, tTop, tW, tH)
     }
 
     fun applyDrag(

@@ -87,7 +87,7 @@ pub fn post_wake(hwnd: HWND) {
 
 pub fn run_tray_loop(
     state: SharedState,
-    mut ui_rx: mpsc::UnboundedReceiver<UiCommand>,
+    mut ui_rx: mpsc::Receiver<UiCommand>,
     wake_hwnd: HWND,
     rate_limiter: Arc<RateLimiter>,
 ) -> Result<()> {
