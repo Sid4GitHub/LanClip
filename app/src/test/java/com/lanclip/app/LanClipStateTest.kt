@@ -61,19 +61,21 @@ class LanClipStateTest {
     }
 
     @Test
-    fun targetCameraModeAfterCropReturnsToCameraOnlyForConnectedCameraSource() {
+    fun confirmCropAlwaysReturnsToMainPageAndCancelReturnsToCameraWhenConnected() {
+        assertEquals(CameraMode.OFF, LanClipStateTransitions.cameraModeAfterCropConfirm())
+
         val connected = ConnectionStatus.Connected("SIDDHARTHA", "copy_only")
         assertEquals(
             CameraMode.CAPTURE,
-            LanClipStateTransitions.targetCameraModeAfterCrop(CropSource.CAMERA, connected),
+            LanClipStateTransitions.cameraModeAfterCropCancel(CropSource.CAMERA, connected),
         )
         assertEquals(
             CameraMode.OFF,
-            LanClipStateTransitions.targetCameraModeAfterCrop(CropSource.GALLERY_SHARE, connected),
+            LanClipStateTransitions.cameraModeAfterCropCancel(CropSource.GALLERY_SHARE, connected),
         )
         assertEquals(
             CameraMode.OFF,
-            LanClipStateTransitions.targetCameraModeAfterCrop(CropSource.CAMERA, ConnectionStatus.Unpaired),
+            LanClipStateTransitions.cameraModeAfterCropCancel(CropSource.CAMERA, ConnectionStatus.Unpaired),
         )
     }
 }

@@ -283,10 +283,7 @@ async fn handle_ping(
         session.last_seq_num = header.seq_num;
     }
     srv.rate_limiter.clear(peer.ip());
-    app.notify_info(
-        "LanClip Ping",
-        format!("Heartbeat from {client_name} ({peer_v4}) — mode: {}", mode.as_wire_str()),
-    );
+    tracing::debug!(client = %client_name, peer = %peer_v4, "Heartbeat ping");
 
     Ok(Json(PingResponse {
         status: "ok",
@@ -665,13 +662,13 @@ mod tests {
             port: 54821,
             paired_mac: Some(phone_mac),
         };
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut map = HashMap::new();
         map.insert(phone_ip, phone_mac);
         let state = Arc::new(tokio::sync::RwLock::new(AppState {
             mode: OperatingMode::CopyOnly,
             pairing: PairingState::Paired(session),
-            notifications_enabled: false,
+            notifications_enabled: true,
             max_image_kb: Some(150),
             save_to_documents: false,
             host_name: "TEST-HOST".into(),
@@ -698,6 +695,7 @@ mod tests {
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(json["max_image_kb"], 150);
+        assert!(rx.try_recv().is_err(), "Heartbeat ping should not emit a toast notification");
     }
 
     #[tokio::test]
