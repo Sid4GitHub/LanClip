@@ -19,6 +19,8 @@ private val Context.lanClipDataStore by preferencesDataStore(name = "lanclip_ses
 data class CropPreferences(
     val cropAfterCameraCapture: Boolean = false,
     val cropAfterGalleryShare: Boolean = false,
+    val cameraEnabled: Boolean = true,
+    val audioEnabled: Boolean = false,
 )
 
 data class PairedSession(
@@ -45,6 +47,8 @@ class SessionStore(context: Context) {
         private val KEY_SESSION_BLOB = stringPreferencesKey("encrypted_session_v1")
         private val KEY_CROP_AFTER_CAMERA_CAPTURE = booleanPreferencesKey("crop_after_camera_capture")
         private val KEY_CROP_AFTER_GALLERY_SHARE = booleanPreferencesKey("crop_after_gallery_share")
+        private val KEY_CAMERA_ENABLED = booleanPreferencesKey("camera_enabled")
+        private val KEY_AUDIO_ENABLED = booleanPreferencesKey("audio_enabled")
     }
 
     val sessionFlow: Flow<PairedSession?> = appContext.lanClipDataStore.data.map { prefs ->
@@ -56,6 +60,8 @@ class SessionStore(context: Context) {
         CropPreferences(
             cropAfterCameraCapture = prefs[KEY_CROP_AFTER_CAMERA_CAPTURE] ?: false,
             cropAfterGalleryShare = prefs[KEY_CROP_AFTER_GALLERY_SHARE] ?: false,
+            cameraEnabled = prefs[KEY_CAMERA_ENABLED] ?: true,
+            audioEnabled = prefs[KEY_AUDIO_ENABLED] ?: false,
         )
     }
 
@@ -70,6 +76,18 @@ class SessionStore(context: Context) {
     suspend fun setCropAfterGalleryShare(enabled: Boolean) {
         appContext.lanClipDataStore.edit { prefs ->
             prefs[KEY_CROP_AFTER_GALLERY_SHARE] = enabled
+        }
+    }
+
+    suspend fun setCameraEnabled(enabled: Boolean) {
+        appContext.lanClipDataStore.edit { prefs ->
+            prefs[KEY_CAMERA_ENABLED] = enabled
+        }
+    }
+
+    suspend fun setAudioEnabled(enabled: Boolean) {
+        appContext.lanClipDataStore.edit { prefs ->
+            prefs[KEY_AUDIO_ENABLED] = enabled
         }
     }
 

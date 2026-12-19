@@ -6,16 +6,24 @@ use axum::body::Bytes;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
 use axum::middleware;
 use axum::routing::post;
-use axum::{Json, Router};
-use image::ImageFormat;
+use axum::Json;
+use axum::Router;
 use serde::Serialize;
 
-use crate::clipboard::{decode_and_process_image, inject_ctrl_v, write_dib_to_clipboard};
+use crate::audio::{
+    parse_media_envelope, AudioPolicyDecision, AudioPolicyGate, SanitizedWavAudio,
+    WavValidationOutcome,
+};
+use crate::clipboard::{
+    decode_and_process_image, deliver_image_and_text, inject_ctrl_v, write_dib_to_clipboard,
+    write_text_to_clipboard,
+};
 use crate::crypto::{
     complete_server_handshake, decrypt_lclp_payload, parse_lclp_header, HandshakeRequest,
-    HandshakeResponse, FLAG_JPEG, FLAG_PING, FLAG_WEBP,
+    HandshakeResponse, FLAG_AUDIO_WAV, FLAG_BUNDLE_MEDIA, FLAG_JPEG, FLAG_PING, FLAG_WEBP,
 };
 use crate::error::AppError;
+use crate::groq_client::GroqClient;
 use crate::persistence::save_session;
 use crate::security::{security_middleware, RateLimiter, SecurityState};
 use crate::state::{
@@ -30,6 +38,10 @@ const MAX_PING_BYTES: usize = 64;
 pub struct ServerState {
     pub app: SharedState,
     pub rate_limiter: Arc<RateLimiter>,
+    pub groq: Arc<GroqClient>,
+    pub delivery_lock: Arc<tokio::sync::Mutex<()>>,
+    #[cfg(test)]
+    pub skip_clipboard: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -37,12 +49,15 @@ pub struct PingResponse {
     pub status: &'static str,
     pub mode: &'static str,
     pub max_image_kb: Option<u32>,
+    pub audio_enabled: bool,
+    pub audio_write_enabled: bool,
 }
 
 #[derive(Debug, Serialize)]
 pub struct ImageResponse {
     pub status: &'static str,
     pub max_image_kb: Option<u32>,
+    pub audio_status: Option<&'static str>,
 }
 
 pub fn build_router(app: SharedState, rate_limiter: Arc<RateLimiter>) -> Router {
@@ -50,7 +65,14 @@ pub fn build_router(app: SharedState, rate_limiter: Arc<RateLimiter>) -> Router 
         app: app.clone(),
         rate_limiter: rate_limiter.clone(),
     };
-    let srv_state = ServerState { app, rate_limiter };
+    let srv_state = ServerState {
+        app,
+        rate_limiter,
+        groq: Arc::new(GroqClient::default()),
+        delivery_lock: Arc::new(tokio::sync::Mutex::new(())),
+        #[cfg(test)]
+        skip_clipboard: false,
+    };
 
     let handshake_route = post(handle_handshake).layer(DefaultBodyLimit::max(MAX_HANDSHAKE_BYTES));
     let image_route = post(handle_image).layer(DefaultBodyLimit::max(MAX_IMAGE_BYTES));
@@ -219,6 +241,8 @@ async fn handle_handshake(
 
                 let mut resp = resp;
                 resp.max_image_kb = app.max_image_kb;
+                resp.audio_enabled = app.audio_enabled;
+                resp.audio_write_enabled = app.audio_write_enabled;
                 (new_session, resp)
             }
         }
@@ -252,6 +276,8 @@ async fn handle_ping(
     let mut app = srv.app.write().await;
     let mode = app.mode;
     let max_image_kb = app.max_image_kb;
+    let audio_enabled = app.audio_enabled;
+    let audio_write_enabled = app.audio_write_enabled;
 
     let (k_c2s, client_name) = match &app.pairing {
         PairingState::Paired(session) => {
@@ -293,6 +319,8 @@ async fn handle_ping(
         status: "ok",
         mode: mode.as_wire_str(),
         max_image_kb,
+        audio_enabled,
+        audio_write_enabled,
     }))
 }
 
@@ -316,7 +344,11 @@ async fn handle_image(
     }
 
     // 2. Validate 46-byte LCLP header before checking session or decrypting.
-    let header = parse_lclp_header(&body, FLAG_JPEG | FLAG_WEBP).inspect_err(|_| {
+    let header = parse_lclp_header(
+        &body,
+        FLAG_JPEG | FLAG_WEBP | FLAG_AUDIO_WAV | FLAG_BUNDLE_MEDIA,
+    )
+    .inspect_err(|_| {
         srv.rate_limiter.record_failure(peer.ip());
     })?;
 
@@ -370,7 +402,15 @@ async fn handle_image(
     };
 
     // 5. Commit replay window atomically in microseconds now that AEAD tag verified.
-    let (mode, max_image_kb, save_to_documents, client_name, updated_session) = {
+    let (
+        mode,
+        max_image_kb,
+        save_to_documents,
+        audio_enabled,
+        audio_write_enabled,
+        client_name,
+        updated_session,
+    ) = {
         let mut app = srv.app.write().await;
         if app.mode == OperatingMode::Disabled {
             return Err(AppError::Disabled);
@@ -378,6 +418,8 @@ async fn handle_image(
         let mode = app.mode;
         let max_image_kb = app.max_image_kb;
         let save_to_documents = app.save_to_documents;
+        let audio_enabled = app.audio_enabled;
+        let audio_write_enabled = app.audio_write_enabled;
         let updated_session = match &mut app.pairing {
             PairingState::Paired(session) => {
                 use subtle::ConstantTimeEq;
@@ -397,6 +439,8 @@ async fn handle_image(
             mode,
             max_image_kb,
             save_to_documents,
+            audio_enabled,
+            audio_write_enabled,
             updated_session.client_name.clone(),
             updated_session,
         )
@@ -404,37 +448,165 @@ async fn handle_image(
 
     srv.rate_limiter.clear(peer.ip());
 
-    let img_format = match header.flags {
-        FLAG_JPEG => ImageFormat::Jpeg,
-        FLAG_WEBP => ImageFormat::WebP,
-        _ => return Err(AppError::BadRequest("Unsupported image flag".into())),
-    };
-
-    let auto_paste = mode == OperatingMode::CopyAndAutoPaste;
-    let should_save = save_to_documents && mode != OperatingMode::Disabled;
-    let incoming_bytes = plaintext.len();
-    let (pasted, dib_bytes, saved_path) = tokio::task::spawn_blocking(move || -> Result<(bool, usize, Option<std::path::PathBuf>), AppError> {
-        let (dib, saved_path) =
-            decode_and_process_image(&plaintext, img_format, max_image_kb, should_save)?;
-        let dib_len = dib.len();
-        write_dib_to_clipboard(&dib).map_err(|e| AppError::Internal(e.to_string()))?;
-        let mut pasted = false;
-        if auto_paste {
-            if let Err(err) = inject_ctrl_v() {
-                tracing::warn!(error = %err, "Clipboard written but Ctrl+V SendInput failed");
-            } else {
-                pasted = true;
-            }
-        }
-        Ok((pasted, dib_len, saved_path))
-    })
-    .await
-    .map_err(|e| AppError::Internal(e.to_string()))??;
-
-    // Persist updated last_seq_num via DPAPI so reboots cannot rewind replay window.
+    // Persist updated last_seq_num via DPAPI BEFORE any audio processing or outbound Groq call
+    // so a host crash mid-transcription cannot let an attacker replay an audio frame.
     if let Err(err) = tokio::task::spawn_blocking(move || save_session(&updated_session)).await {
         tracing::warn!(error = %err, "Failed to persist updated sequence number");
     }
+
+    // 6. Post-auth audio policy gate (prevents unauthenticated audio_enabled oracle).
+    let has_image = matches!(header.flags, FLAG_JPEG | FLAG_WEBP | FLAG_BUNDLE_MEDIA);
+    let decision = AudioPolicyGate::evaluate(mode, audio_enabled, audio_write_enabled, has_image);
+    if !has_image && matches!(decision, AudioPolicyDecision::RejectAudioOnly) {
+        let app = srv.app.read().await;
+        app.notify_info(
+            "LanClip Audio Rejected",
+            format!("Ignored voice note from {client_name} ({peer_v4}) — Audio is disabled on PC"),
+        );
+        return Err(AppError::AudioDisabled);
+    }
+
+    let keep_audio = matches!(decision, AudioPolicyDecision::Transcribe(_));
+    let incoming_bytes = plaintext.len();
+    let parsed = parse_media_envelope(header.flags, plaintext, keep_audio)?;
+
+    // 7. Sanitize & transcribe audio only when compile-time permit authorizes it.
+    let mut transcript: Option<String> = None;
+    let mut audio_status: Option<&'static str> = if has_image && header.flags == FLAG_BUNDLE_MEDIA && !keep_audio {
+        Some("ignored")
+    } else {
+        None
+    };
+
+    if let AudioPolicyDecision::Transcribe(permit) = decision {
+        if let Some(raw_wav) = parsed.wav_bytes {
+            let validation = tokio::task::spawn_blocking(move || SanitizedWavAudio::from_raw_wav(raw_wav))
+                .await
+                .map_err(|e| AppError::Internal(e.to_string()))?;
+
+            match validation {
+                Ok(WavValidationOutcome::SilenceOnly) => {
+                    audio_status = Some("silence");
+                    tracing::info!(
+                        client = %client_name,
+                        peer = %peer_v4,
+                        "Skipped Groq transcription for silence-only audio"
+                    );
+                }
+                Ok(WavValidationOutcome::Speech(clean_wav)) => {
+                    match srv.groq.transcribe(&permit, clean_wav).await {
+                        Ok(text) => {
+                            transcript = Some(text);
+                            audio_status = Some("transcribed");
+                        }
+                        Err(AppError::GroqKeyMissing) => {
+                            {
+                                let app = srv.app.read().await;
+                                app.notify_security_warning(
+                                    "Groq API Key Missing",
+                                    "Set User env var GROQ_API_KEY_LANCLIP to transcribe voice notes.",
+                                );
+                            }
+                            if !has_image {
+                                return Err(AppError::GroqKeyMissing);
+                            }
+                            audio_status = Some("key_missing");
+                        }
+                        Err(err) => {
+                            {
+                                let app = srv.app.read().await;
+                                app.notify_info(
+                                    "LanClip Audio Failed",
+                                    "Voice note transcription failed. Check internet connection or Groq quota.",
+                                );
+                            }
+                            if !has_image {
+                                return Err(err);
+                            }
+                            audio_status = Some("failed");
+                        }
+                    }
+                }
+                Err(err) => {
+                    if !has_image {
+                        return Err(err);
+                    }
+                    tracing::warn!(
+                        client = %client_name,
+                        peer = %peer_v4,
+                        "Ignored invalid bundled audio payload; continuing with image"
+                    );
+                    audio_status = Some("failed");
+                }
+            }
+        }
+    }
+
+    // 8. Serialize clipboard & Ctrl+V delivery so concurrent arrivals cannot interleave pastes.
+    let auto_paste = mode == OperatingMode::CopyAndAutoPaste;
+    let should_save = save_to_documents && mode != OperatingMode::Disabled;
+    #[cfg(test)]
+    let skip_clipboard = srv.skip_clipboard;
+    #[cfg(not(test))]
+    let skip_clipboard = false;
+
+    let _delivery_guard = srv.delivery_lock.lock().await;
+    let image_part = parsed.image;
+    let transcript_for_delivery = transcript;
+    let has_transcript = transcript_for_delivery.is_some();
+
+    let (status_str, dib_bytes, saved_path, delivery_note) =
+        tokio::task::spawn_blocking(move || -> Result<(&'static str, usize, Option<std::path::PathBuf>, Option<&'static str>), AppError> {
+            match (image_part, transcript_for_delivery) {
+                (Some(img), Some(text)) => {
+                    let (dib, saved_path) =
+                        decode_and_process_image(&img.bytes, img.format, max_image_kb, should_save)?;
+                    let dib_len = dib.len();
+                    if skip_clipboard {
+                        return Ok(("copied", dib_len, saved_path, None));
+                    }
+                    let (pasted, note) = deliver_image_and_text(&dib, &text, auto_paste)
+                        .map_err(|e| AppError::Internal(e.to_string()))?;
+                    Ok((if pasted { "pasted" } else { "copied" }, dib_len, saved_path, note))
+                }
+                (Some(img), None) => {
+                    let (dib, saved_path) =
+                        decode_and_process_image(&img.bytes, img.format, max_image_kb, should_save)?;
+                    let dib_len = dib.len();
+                    if skip_clipboard {
+                        return Ok(("copied", dib_len, saved_path, None));
+                    }
+                    write_dib_to_clipboard(&dib).map_err(|e| AppError::Internal(e.to_string()))?;
+                    let mut pasted = false;
+                    if auto_paste {
+                        if let Err(err) = inject_ctrl_v() {
+                            tracing::warn!(error = %err, "Clipboard written but Ctrl+V SendInput failed");
+                        } else {
+                            pasted = true;
+                        }
+                    }
+                    Ok((if pasted { "pasted" } else { "copied" }, dib_len, saved_path, None))
+                }
+                (None, Some(text)) => {
+                    if skip_clipboard {
+                        return Ok(("copied", 0, None, None));
+                    }
+                    write_text_to_clipboard(&text).map_err(|e| AppError::Internal(e.to_string()))?;
+                    let mut pasted = false;
+                    if auto_paste {
+                        if let Err(err) = inject_ctrl_v() {
+                            tracing::warn!(error = %err, "Text clipboard written but Ctrl+V SendInput failed");
+                        } else {
+                            pasted = true;
+                        }
+                    }
+                    Ok((if pasted { "pasted" } else { "copied" }, 0, None, None))
+                }
+                (None, None) => Ok(("skipped", 0, None, None)),
+            }
+        })
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))??;
 
     tracing::info!(
         client = %client_name,
@@ -443,25 +615,54 @@ async fn handle_image(
         dib_bytes,
         max_image_kb = ?max_image_kb,
         saved_path = ?saved_path,
-        pasted,
-        "Image copied to clipboard"
+        audio_status = ?audio_status,
+        status = status_str,
+        "Media frame processed"
     );
 
-    let status_str = if pasted { "pasted" } else { "copied" };
     {
         let app = srv.app.read().await;
-        let verb = if pasted { "Copied & pasted" } else { "Copied" };
-        let body = if saved_path.is_some() {
-            format!("{verb} photo from {client_name} ({peer_v4}) & saved to Documents\\LanClip")
+        if let Some(note) = delivery_note {
+            app.notify_info("LanClip Delivery Notice", note);
+        } else if has_image && has_transcript {
+            let verb = if status_str == "pasted" { "Pasted" } else { "Copied" };
+            app.notify_info(
+                "LanClip Image + Voice Received",
+                format!("{verb} image and transcribed note from {client_name} ({peer_v4})"),
+            );
+        } else if has_image {
+            let verb = if status_str == "pasted" { "Copied & pasted" } else { "Copied" };
+            let suffix = match audio_status {
+                Some("ignored") => " (audio ignored)",
+                Some("key_missing") => " (Groq key missing)",
+                Some("failed") => " (audio failed)",
+                Some("silence") => " (audio silent)",
+                _ => "",
+            };
+            let body = if saved_path.is_some() {
+                format!("{verb} photo from {client_name} ({peer_v4}) & saved to Documents\\LanClip{suffix}")
+            } else {
+                format!("{verb} photo from {client_name} ({peer_v4}){suffix}")
+            };
+            app.notify_info("LanClip Image Received", body);
+        } else if has_transcript {
+            let verb = if status_str == "pasted" { "Copied & pasted" } else { "Copied" };
+            app.notify_info(
+                "LanClip Voice Note Received",
+                format!("{verb} transcribed text from {client_name} ({peer_v4})"),
+            );
         } else {
-            format!("{verb} photo from {client_name} ({peer_v4})")
-        };
-        app.notify_info("LanClip Image Received", body);
+            app.notify_info(
+                "LanClip Voice Note Skipped",
+                format!("No speech detected in audio from {client_name} ({peer_v4})"),
+            );
+        }
     }
 
     Ok(Json(ImageResponse {
         status: status_str,
         max_image_kb,
+        audio_status,
     }))
 }
 
@@ -503,6 +704,8 @@ mod tests {
             notifications_enabled,
             max_image_kb: None,
             save_to_documents: false,
+            audio_enabled: false,
+            audio_write_enabled: false,
             host_name: "TEST-HOST".into(),
             bound_ip: Ipv4Addr::new(192, 168, 1, 10),
             netmask: Ipv4Addr::new(255, 255, 255, 0),
@@ -695,6 +898,8 @@ mod tests {
             notifications_enabled: true,
             max_image_kb: Some(150),
             save_to_documents: false,
+            audio_enabled: false,
+            audio_write_enabled: false,
             host_name: "TEST-HOST".into(),
             bound_ip: Ipv4Addr::new(192, 168, 1, 10),
             netmask: Ipv4Addr::new(255, 255, 255, 0),
@@ -748,6 +953,8 @@ mod tests {
             notifications_enabled: false,
             max_image_kb: None,
             save_to_documents: true,
+            audio_enabled: false,
+            audio_write_enabled: false,
             host_name: "TEST-HOST".into(),
             bound_ip: Ipv4Addr::new(192, 168, 1, 10),
             netmask: Ipv4Addr::new(255, 255, 255, 0),
@@ -824,6 +1031,278 @@ mod tests {
             phone_ip,
         );
         let resp_ok = app.oneshot(req_ok).await.unwrap();
+        assert_eq!(resp_ok.status(), StatusCode::OK);
+    }
+
+    fn build_test_router_skip_clipboard(
+        mode: OperatingMode,
+        pairing: PairingState,
+        audio_enabled: bool,
+        audio_write_enabled: bool,
+        mac_map: Vec<(Ipv4Addr, [u8; 6])>,
+    ) -> Router {
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let mut map = HashMap::new();
+        for (ip, mac) in mac_map {
+            map.insert(ip, mac);
+        }
+        let app = Arc::new(tokio::sync::RwLock::new(AppState {
+            mode,
+            pairing,
+            notifications_enabled: false,
+            max_image_kb: None,
+            save_to_documents: false,
+            audio_enabled,
+            audio_write_enabled,
+            host_name: "TEST-HOST".into(),
+            bound_ip: Ipv4Addr::new(192, 168, 1, 10),
+            netmask: Ipv4Addr::new(255, 255, 255, 0),
+            bound_port: 54821,
+            ui_tx: Some(tx),
+            mac_resolver: Arc::new(MockMacResolver(Mutex::new(map))),
+        }));
+        let rate_limiter = Arc::new(RateLimiter::default());
+        let sec_state = SecurityState {
+            app: app.clone(),
+            rate_limiter: rate_limiter.clone(),
+        };
+        let srv_state = ServerState {
+            app,
+            rate_limiter,
+            groq: Arc::new(GroqClient::default()),
+            delivery_lock: Arc::new(tokio::sync::Mutex::new(())),
+            skip_clipboard: true,
+        };
+        Router::new()
+            .route(
+                "/v1/image",
+                post(handle_image).layer(DefaultBodyLimit::max(MAX_IMAGE_BYTES)),
+            )
+            .with_state(srv_state)
+            .layer(middleware::from_fn_with_state(sec_state, security_middleware))
+    }
+
+    #[tokio::test]
+    async fn audio_only_rejected_post_auth_without_unauth_oracle() {
+        use http_body_util::BodyExt;
+
+        let sid = [0x12; 16];
+        let k_c2s = [0x34; 32];
+        let phone_mac = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06];
+        let phone_ip = Ipv4Addr::new(192, 168, 1, 60);
+        let session = SessionState {
+            sid,
+            k_c2s: Zeroizing::new(k_c2s),
+            k_s2c: Zeroizing::new([0x56; 32]),
+            last_seq_num: 0,
+            client_name: "Pixel".into(),
+            port: 54821,
+            paired_mac: Some(phone_mac),
+        };
+        let app = build_test_router_skip_clipboard(
+            OperatingMode::CopyOnly,
+            PairingState::Paired(session),
+            false,
+            false,
+            vec![(phone_ip, phone_mac)],
+        );
+
+        // Wrong SID must return 401 UNAUTHORIZED (must NOT leak AUDIO_DISABLED oracle).
+        let unauth_wav = build_lclp_frame_for_test(FLAG_AUDIO_WAV, &[0xFF; 16], 1, [1, 2, 3, 4], &k_c2s, b"fake");
+        let resp_unauth = app
+            .clone()
+            .oneshot(with_connect_info(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/image")
+                    .header("X-LanClip-Client", "android-v1")
+                    .body(Body::from(unauth_wav))
+                    .unwrap(),
+                phone_ip,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp_unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Valid authenticated audio-only with audio_enabled=false returns 403 AUDIO_DISABLED.
+        let valid_wav = build_lclp_frame_for_test(FLAG_AUDIO_WAV, &sid, 1, [1, 2, 3, 4], &k_c2s, b"fake");
+        let resp = app
+            .oneshot(with_connect_info(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/image")
+                    .header("X-LanClip-Client", "android-v1")
+                    .body(Body::from(valid_wav))
+                    .unwrap(),
+                phone_ip,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["error"], "AUDIO_DISABLED");
+    }
+
+    #[tokio::test]
+    async fn bundle_with_writing_off_ignores_audio_and_skips_groq_completely() {
+        use http_body_util::BodyExt;
+        use image::{ImageBuffer, ImageFormat, Rgba};
+        use std::io::Cursor;
+
+        let sid = [0x21; 16];
+        let k_c2s = [0x43; 32];
+        let phone_mac = [0xAA, 0x00, 0xBB, 0x00, 0xCC, 0x01];
+        let phone_ip = Ipv4Addr::new(192, 168, 1, 61);
+        let session = SessionState {
+            sid,
+            k_c2s: Zeroizing::new(k_c2s),
+            k_s2c: Zeroizing::new([0x65; 32]),
+            last_seq_num: 0,
+            client_name: "Pixel".into(),
+            port: 54821,
+            paired_mac: Some(phone_mac),
+        };
+        let app = build_test_router_skip_clipboard(
+            OperatingMode::CopyOnly,
+            PairingState::Paired(session),
+            true,  // audio enabled
+            false, // write-with-image DISABLED -> must ignore audio & never call Groq
+            vec![(phone_ip, phone_mac)],
+        );
+
+        let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
+            ImageBuffer::from_pixel(4, 4, Rgba([20, 180, 160, 255]));
+        let mut jpg = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .to_rgb8()
+            .write_to(&mut Cursor::new(&mut jpg), ImageFormat::Jpeg)
+            .unwrap();
+
+        let fake_audio = b"NOT_EVEN_PARSED_WHEN_IGNORED";
+        let mut bundle = Vec::new();
+        bundle.push(crate::audio::BUNDLE_ENVELOPE_VERSION);
+        bundle.push(FLAG_JPEG);
+        bundle.extend_from_slice(&(jpg.len() as u32).to_be_bytes());
+        bundle.extend_from_slice(&jpg);
+        bundle.extend_from_slice(&(fake_audio.len() as u32).to_be_bytes());
+        bundle.extend_from_slice(fake_audio);
+
+        let frame =
+            build_lclp_frame_for_test(FLAG_BUNDLE_MEDIA, &sid, 1, [9, 8, 7, 6], &k_c2s, &bundle);
+        let resp = app
+            .clone()
+            .oneshot(with_connect_info(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/image")
+                    .header("X-LanClip-Client", "android-v1")
+                    .body(Body::from(frame))
+                    .unwrap(),
+                phone_ip,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["status"], "copied");
+        assert_eq!(json["audio_status"], "ignored");
+
+        // Malformed trailing byte must return 400 BAD_REQUEST.
+        let mut bad_bundle = bundle;
+        bad_bundle.push(0xFF);
+        let bad_frame =
+            build_lclp_frame_for_test(FLAG_BUNDLE_MEDIA, &sid, 2, [1, 1, 1, 1], &k_c2s, &bad_bundle);
+        let resp_bad = app
+            .oneshot(with_connect_info(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/image")
+                    .header("X-LanClip-Client", "android-v1")
+                    .body(Body::from(bad_frame))
+                    .unwrap(),
+                phone_ip,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp_bad.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn disabled_mode_rejects_audio_only_and_forged_high_seq_audio_does_not_bump_window() {
+        let sid = [0x33; 16];
+        let k_c2s = [0x44; 32];
+        let phone_mac = [0x11, 0x33, 0x55, 0x77, 0x99, 0xBB];
+        let phone_ip = Ipv4Addr::new(192, 168, 1, 62);
+        let session = SessionState {
+            sid,
+            k_c2s: Zeroizing::new(k_c2s),
+            k_s2c: Zeroizing::new([0x55; 32]),
+            last_seq_num: 0,
+            client_name: "Pixel".into(),
+            port: 54821,
+            paired_mac: Some(phone_mac),
+        };
+        let app_disabled = build_test_router_skip_clipboard(
+            OperatingMode::Disabled,
+            PairingState::Paired(session.clone()),
+            true,
+            true,
+            vec![(phone_ip, phone_mac)],
+        );
+        let frame = build_lclp_frame_for_test(FLAG_AUDIO_WAV, &sid, 1, [1, 2, 3, 4], &k_c2s, b"wav");
+        let resp = app_disabled
+            .oneshot(with_connect_info(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/image")
+                    .header("X-LanClip-Client", "android-v1")
+                    .body(Body::from(frame))
+                    .unwrap(),
+                phone_ip,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        let (app_active, _rx) = test_app_and_rx(
+            OperatingMode::CopyOnly,
+            PairingState::Paired(session),
+            false,
+            vec![(phone_ip, phone_mac)],
+        );
+        let mut forged = build_lclp_frame_for_test(FLAG_AUDIO_WAV, &sid, 500, [1, 2, 3, 4], &k_c2s, b"wav");
+        let last = forged.len() - 1;
+        forged[last] ^= 0xFF;
+        let resp_bad = app_active
+            .clone()
+            .oneshot(with_connect_info(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/image")
+                    .header("X-LanClip-Client", "android-v1")
+                    .body(Body::from(forged))
+                    .unwrap(),
+                phone_ip,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp_bad.status(), StatusCode::BAD_REQUEST);
+
+        let valid_ping = build_lclp_frame_for_test(FLAG_PING, &sid, 1, [2, 3, 4, 5], &k_c2s, &[]);
+        let resp_ok = app_active
+            .oneshot(with_connect_info(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/ping")
+                    .header("X-LanClip-Client", "android-v1")
+                    .body(Body::from(valid_ping))
+                    .unwrap(),
+                phone_ip,
+            ))
+            .await
+            .unwrap();
         assert_eq!(resp_ok.status(), StatusCode::OK);
     }
 }

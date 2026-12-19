@@ -57,6 +57,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.FlashOff
 import androidx.compose.material.icons.rounded.FlashOn
 import androidx.compose.material.icons.rounded.LinkOff
+import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
@@ -135,6 +136,8 @@ fun LanClipScreen(
     uiState: LanClipUiState,
     hasCameraPermission: Boolean,
     permissionDenied: Boolean,
+    hasAudioPermission: Boolean = false,
+    audioPermissionDenied: Boolean = false,
     onOpenCamera: () -> Unit,
     onOpenQrScan: () -> Unit,
     onCloseCamera: () -> Unit,
@@ -142,8 +145,13 @@ fun LanClipScreen(
     onCameraInteraction: () -> Unit,
     onToggleFlash: () -> Unit,
     onCapture: (ImagePayloadProvider?) -> Unit,
+    onToggleCameraEnabled: (Boolean) -> Unit = {},
+    onToggleAudioEnabled: (Boolean) -> Unit = {},
     onToggleCropCamera: (Boolean) -> Unit,
     onToggleCropGallery: (Boolean) -> Unit,
+    onStartRecording: () -> Unit = {},
+    onStopRecording: () -> Unit = {},
+    onDiscardRecording: () -> Unit = {},
     onConfirmCrop: (NormalizedCropRect, Int) -> Unit,
     onCancelCrop: () -> Unit,
     onQrDecoded: (com.lanclip.app.crypto.PairingQrData) -> Unit,
@@ -161,21 +169,42 @@ fun LanClipScreen(
     }
 
     val pendingCrop = uiState.pendingCrop
+    val isCaptureBlockedByDisconnect =
+        uiState.cameraMode == CameraMode.CAPTURE && uiState.status !is ConnectionStatus.Connected
     if (pendingCrop != null) {
         CropImageScreen(
             pendingCrop = pendingCrop,
+            audioEnabled = uiState.audioEnabled,
+            cropEnabled = when (pendingCrop.source) {
+                CropSource.CAMERA -> uiState.cropAfterCameraCapture
+                CropSource.GALLERY_SHARE -> uiState.cropAfterGalleryShare
+                CropSource.AUDIO_ONLY -> false
+            },
+            hostAudioEnabled = uiState.hostAudioEnabled,
+            hostAudioWriteEnabled = uiState.hostAudioWriteEnabled,
+            isRecordingAudio = uiState.isRecordingAudio,
+            audioDurationMs = uiState.audioDurationMs,
+            audioAmplitude = uiState.audioAmplitude,
+            recordedAudioBytes = uiState.recordedAudioBytes,
             isSending = uiState.isCapturing,
             feedbackMessage = uiState.feedbackMessage,
+            onStartRecording = onStartRecording,
+            onStopRecording = onStopRecording,
+            onDiscardRecording = onDiscardRecording,
             onConfirmCrop = onConfirmCrop,
             onCancelCrop = onCancelCrop,
         )
-    } else if (uiState.cameraMode == CameraMode.OFF || !hasCameraPermission) {
+    } else if (uiState.cameraMode == CameraMode.OFF || isCaptureBlockedByDisconnect || !hasCameraPermission) {
         StandbyHomeContent(
             uiState = uiState,
             hasCameraPermission = hasCameraPermission,
             permissionDenied = permissionDenied,
+            hasAudioPermission = hasAudioPermission,
+            audioPermissionDenied = audioPermissionDenied,
             onOpenCamera = onOpenCamera,
             onOpenQrScan = onOpenQrScan,
+            onToggleCameraEnabled = onToggleCameraEnabled,
+            onToggleAudioEnabled = onToggleAudioEnabled,
             onToggleCropCamera = onToggleCropCamera,
             onToggleCropGallery = onToggleCropGallery,
             onRefreshStatus = onRefreshStatus,
@@ -204,8 +233,12 @@ private fun StandbyHomeContent(
     uiState: LanClipUiState,
     hasCameraPermission: Boolean,
     permissionDenied: Boolean,
+    hasAudioPermission: Boolean,
+    audioPermissionDenied: Boolean,
     onOpenCamera: () -> Unit,
     onOpenQrScan: () -> Unit,
+    onToggleCameraEnabled: (Boolean) -> Unit,
+    onToggleAudioEnabled: (Boolean) -> Unit,
     onToggleCropCamera: (Boolean) -> Unit,
     onToggleCropGallery: (Boolean) -> Unit,
     onRefreshStatus: () -> Unit,
@@ -309,7 +342,11 @@ private fun StandbyHomeContent(
                     is ConnectionStatus.Connected -> Triple(
                         Color(0xFF134E4A),
                         Color(0xFF2DD4BF),
-                        Icons.Rounded.PhotoCamera,
+                        if (!uiState.cameraEnabled && uiState.audioEnabled) {
+                            Icons.Rounded.Mic
+                        } else {
+                            Icons.Rounded.PhotoCamera
+                        },
                     )
                     is ConnectionStatus.Unreachable,
                     is ConnectionStatus.SessionExpired -> Triple(
@@ -350,7 +387,7 @@ private fun StandbyHomeContent(
                 Spacer(modifier = Modifier.height(18.dp))
 
                 val headline = when (status) {
-                    is ConnectionStatus.Connected -> "Ready to Snap"
+                    is ConnectionStatus.Connected -> "Ready to Capture"
                     is ConnectionStatus.SessionExpired -> "Session Expired"
                     is ConnectionStatus.Unreachable -> if (status.reason == "DISABLED") {
                         "Host Disabled on PC"
@@ -380,7 +417,17 @@ private fun StandbyHomeContent(
                             "Copy Only"
                         }
                         val sizeLabel = uiState.maxImageKb?.let { "$it KB" } ?: "Original"
-                        "PC mode: $modeLabel • Max size: $sizeLabel\nCamera is off to save battery."
+                        val pcAudioLabel = when {
+                            !uiState.hostAudioEnabled -> "Off"
+                            uiState.hostAudioWriteEnabled -> "On + Write"
+                            else -> "On (Audio-only)"
+                        }
+                        val activeModes = when {
+                            uiState.cameraEnabled && uiState.audioEnabled -> "Camera + Audio"
+                            uiState.audioEnabled -> "Audio only"
+                            else -> "Camera only"
+                        }
+                        "PC: $modeLabel • Max: $sizeLabel\nPC Audio: $pcAudioLabel • Mode: $activeModes"
                     }
                     is ConnectionStatus.SessionExpired -> {
                         "Unpaired on ${status.host} or session invalidated. Scan QR to re-pair."
@@ -434,14 +481,22 @@ private fun StandbyHomeContent(
                     }
                 }
 
-                if (permissionDenied && !hasCameraPermission) {
+                if ((permissionDenied && !hasCameraPermission) || (audioPermissionDenied && !hasAudioPermission)) {
                     Spacer(modifier = Modifier.height(14.dp))
                     Surface(
                         color = Color(0xFF451A03),
                         shape = RoundedCornerShape(14.dp),
                     ) {
+                        val permText = when {
+                            permissionDenied && !hasCameraPermission && audioPermissionDenied && !hasAudioPermission ->
+                                "Camera and microphone permissions are required for the selected modes."
+                            audioPermissionDenied && !hasAudioPermission ->
+                                "Microphone permission is required to record voice notes."
+                            else ->
+                                "Camera permission is required to scan QR codes and snap photos."
+                        }
                         Text(
-                            text = "Camera permission is required to scan QR codes and snap photos.",
+                            text = permText,
                             color = Color(0xFFFDE68A),
                             style = MaterialTheme.typography.bodySmall,
                             textAlign = TextAlign.Center,
@@ -502,26 +557,63 @@ private fun StandbyHomeContent(
                 ) {
                     Button(
                         onClick = onOpenCamera,
+                        enabled = !uiState.isOpeningCamera,
                         shape = RoundedCornerShape(28.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = Color(0xFF14B8A6),
                             contentColor = Color(0xFF042F2E),
+                            disabledContainerColor = Color(0xFF0D9488),
+                            disabledContentColor = Color(0xFF042F2E),
                         ),
                         modifier = Modifier
                             .weight(1f)
                             .height(58.dp),
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.PhotoCamera,
-                            contentDescription = null,
-                            modifier = Modifier.size(22.dp),
-                        )
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Text(
-                            text = "Open Camera",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold,
-                        )
+                        if (uiState.isOpeningCamera) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(20.dp),
+                                strokeWidth = 2.5.dp,
+                                color = Color(0xFF042F2E),
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Text(
+                                text = "Checking PC...",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        } else {
+                            when {
+                                uiState.cameraEnabled && uiState.audioEnabled -> {
+                                    Icon(
+                                        imageVector = Icons.Rounded.PhotoCamera,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Icon(
+                                        imageVector = Icons.Rounded.Mic,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                }
+                                uiState.audioEnabled -> Icon(
+                                    imageVector = Icons.Rounded.Mic,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(22.dp),
+                                )
+                                else -> Icon(
+                                    imageVector = Icons.Rounded.PhotoCamera,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(22.dp),
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Text(
+                                text = "Capture",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
                     }
 
                     FilledTonalButton(
@@ -602,8 +694,12 @@ private fun StandbyHomeContent(
 
     if (showSettingsSheet) {
         LanClipSettingsSheet(
+            cameraEnabled = uiState.cameraEnabled,
+            audioEnabled = uiState.audioEnabled,
             cropAfterCameraCapture = uiState.cropAfterCameraCapture,
             cropAfterGalleryShare = uiState.cropAfterGalleryShare,
+            onToggleCameraEnabled = onToggleCameraEnabled,
+            onToggleAudioEnabled = onToggleAudioEnabled,
             onToggleCropCamera = onToggleCropCamera,
             onToggleCropGallery = onToggleCropGallery,
             onDismiss = { showSettingsSheet = false },
@@ -682,8 +778,16 @@ private fun ActiveCameraContent(
         }
     }
 
-    LaunchedEffect(uiState.cameraMode, lifecycleOwner) {
-        val targetMode = uiState.cameraMode
+    val activeCameraMode = if (
+        uiState.cameraMode == CameraMode.CAPTURE &&
+        uiState.status !is ConnectionStatus.Connected
+    ) {
+        CameraMode.OFF
+    } else {
+        uiState.cameraMode
+    }
+
+    LaunchedEffect(activeCameraMode, lifecycleOwner) {
         var provider: ProcessCameraProvider? = null
         try {
             provider = ProcessCameraProvider.awaitInstance(context)
@@ -698,7 +802,7 @@ private fun ActiveCameraContent(
             imageCapture = null
             payloadProvider = null
 
-            if (targetMode == CameraMode.QR_SCAN) {
+            if (activeCameraMode == CameraMode.QR_SCAN) {
                 qrAnalyzer.reset()
                 // Dense Version 31-32 pairing QR (~145x145 modules) requires >=1080p frames;
                 // CameraX ImageAnalysis otherwise defaults to 640x480.
@@ -736,7 +840,7 @@ private fun ActiveCameraContent(
                     .setAutoCancelDuration(3, TimeUnit.SECONDS)
                     .build()
                 boundCamera.cameraControl.startFocusAndMetering(afAction)
-            } else if (targetMode == CameraMode.CAPTURE) {
+            } else if (activeCameraMode == CameraMode.CAPTURE) {
                 val captureResolutionSelector = ResolutionSelector.Builder()
                     .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
                     .build()
@@ -1475,8 +1579,12 @@ private suspend fun PreviewView.awaitValidViewPort(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun LanClipSettingsSheet(
+    cameraEnabled: Boolean,
+    audioEnabled: Boolean,
     cropAfterCameraCapture: Boolean,
     cropAfterGalleryShare: Boolean,
+    onToggleCameraEnabled: (Boolean) -> Unit,
+    onToggleAudioEnabled: (Boolean) -> Unit,
     onToggleCropCamera: (Boolean) -> Unit,
     onToggleCropGallery: (Boolean) -> Unit,
     onDismiss: () -> Unit,
@@ -1502,13 +1610,59 @@ fun LanClipSettingsSheet(
             )
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = "Configure cropping before images are sent to your PC.",
+                text = "Choose capture modes and image cropping behavior.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = Color(0xFF94A3B8),
             )
 
-            Spacer(modifier = Modifier.height(18.dp))
+            Spacer(modifier = Modifier.height(16.dp))
 
+            Text(
+                text = "Capture Modes",
+                style = MaterialTheme.typography.labelLarge,
+                color = Color(0xFF5EEAD4),
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(bottom = 6.dp, start = 4.dp),
+            )
+            Surface(
+                color = Color(0xFF0B1120),
+                shape = RoundedCornerShape(20.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.dp, Color(0xFF1E293B), RoundedCornerShape(20.dp)),
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
+                    SettingsSwitchRow(
+                        checked = cameraEnabled,
+                        title = "Camera",
+                        subtitle = "Capture photos to send to your PC",
+                        onCheckedChange = onToggleCameraEnabled,
+                    )
+                    HorizontalDivider(color = Color(0xFF1E293B), thickness = 1.dp)
+                    SettingsSwitchRow(
+                        checked = audioEnabled,
+                        title = "Audio",
+                        subtitle = "Record optional voice notes transcribed on PC",
+                        onCheckedChange = onToggleAudioEnabled,
+                    )
+                }
+            }
+            Text(
+                text = "At least one capture mode must stay enabled.",
+                style = MaterialTheme.typography.labelSmall,
+                color = Color(0xFF64748B),
+                modifier = Modifier.padding(top = 6.dp, start = 4.dp),
+            )
+
+            Spacer(modifier = Modifier.height(16.dp))
+
+            Text(
+                text = "Cropping",
+                style = MaterialTheme.typography.labelLarge,
+                color = Color(0xFF5EEAD4),
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(bottom = 6.dp, start = 4.dp),
+            )
             Surface(
                 color = Color(0xFF0B1120),
                 shape = RoundedCornerShape(20.dp),

@@ -17,6 +17,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::crypto::{build_qr_payload, generate_ephemeral_pairing, PAIRING_TTL_SECS};
+use crate::groq_client::is_groq_key_configured;
 use crate::notify::{init_notifications, show_toast};
 use crate::persistence::{delete_session, save_prefs};
 use crate::qr_window::{close_qr_popup, show_qr_popup};
@@ -98,9 +99,21 @@ pub fn run_tray_loop(
         tracing::warn!(error = %err, "Failed to initialize Windows Toast AUMID");
     }
 
-    let (initial_notif_enabled, initial_max_kb, initial_save_docs) = {
+    let (
+        initial_notif_enabled,
+        initial_max_kb,
+        initial_save_docs,
+        initial_audio_enabled,
+        initial_audio_write_enabled,
+    ) = {
         let st = state.blocking_read();
-        (st.notifications_enabled, st.max_image_kb, st.save_to_documents)
+        (
+            st.notifications_enabled,
+            st.max_image_kb,
+            st.save_to_documents,
+            st.audio_enabled,
+            st.audio_write_enabled,
+        )
     };
 
     let menu = Menu::new();
@@ -118,6 +131,18 @@ pub fn run_tray_loop(
         initial_save_docs,
         None,
     );
+    let toggle_audio = CheckMenuItem::new(
+        "Enable Audio Transcription (Groq)",
+        true,
+        initial_audio_enabled,
+        None,
+    );
+    let toggle_audio_write = CheckMenuItem::new(
+        "Write Audio Text with Image",
+        initial_audio_enabled,
+        initial_audio_write_enabled,
+        None,
+    );
     let toggle_notif = CheckMenuItem::new("Enable Notifications", true, initial_notif_enabled, None);
     let show_qr = MenuItem::new("Show Pairing QR", true, None);
     let unpair = MenuItem::new("Unpair Device", true, None);
@@ -129,6 +154,10 @@ pub fn run_tray_loop(
     menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&size_item)?;
     menu.append(&toggle_save_docs)?;
+    menu.append(&PredefinedMenuItem::separator())?;
+    menu.append(&toggle_audio)?;
+    menu.append(&toggle_audio_write)?;
+    menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&toggle_notif)?;
     menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&show_qr)?;
@@ -141,6 +170,8 @@ pub fn run_tray_loop(
     let id_disabled: MenuId = mode_disabled.id().clone();
     let id_size: MenuId = size_item.id().clone();
     let id_save_docs: MenuId = toggle_save_docs.id().clone();
+    let id_audio: MenuId = toggle_audio.id().clone();
+    let id_audio_write: MenuId = toggle_audio_write.id().clone();
     let id_notif: MenuId = toggle_notif.id().clone();
     let id_qr: MenuId = show_qr.id().clone();
     let id_unpair: MenuId = unpair.id().clone();
@@ -201,8 +232,17 @@ pub fn run_tray_loop(
             PairingState::PairingOpen(_) => "Pairing Open".into(),
             PairingState::Unpaired => "Unpaired".into(),
         };
+        let audio_str = if !st.audio_enabled {
+            "Off"
+        } else if st.audio_write_enabled {
+            "On+Write"
+        } else {
+            "On"
+        };
         let size_str = format_image_kb(st.max_image_kb);
-        let _ = icon_ref.set_tooltip(Some(format!("LanClip — {mode_str} ({pair_str}, Size: {size_str})")));
+        let _ = icon_ref.set_tooltip(Some(format!(
+            "LanClip — {mode_str} ({pair_str}, Size: {size_str}, Audio: {audio_str})"
+        )));
     };
     let update_tooltip = |st: &crate::state::AppState| apply_tooltip(&tray_icon, st);
     {
@@ -238,9 +278,16 @@ pub fn run_tray_loop(
                     PairingState::PairingOpen(_) => "Pairing Open".into(),
                     PairingState::Unpaired => "Unpaired".into(),
                 };
+                let audio_str = if !st.audio_enabled {
+                    "Off"
+                } else if st.audio_write_enabled {
+                    "On+Write"
+                } else {
+                    "On"
+                };
                 let size_str = format_image_kb(new_kb);
                 let _ = tray_for_change.set_tooltip(Some(format!(
-                    "LanClip — {mode_str} ({pair_str}, Size: {size_str})"
+                    "LanClip — {mode_str} ({pair_str}, Size: {size_str}, Audio: {audio_str})"
                 )));
                 (st.prefs(), format!("Image Size: {size_str}..."))
             };
@@ -325,6 +372,32 @@ pub fn run_tray_loop(
                     let prefs = {
                         let mut st = state.blocking_write();
                         st.save_to_documents = enabled;
+                        st.prefs()
+                    };
+                    let _ = save_prefs(&prefs);
+                } else if event.id == id_audio {
+                    let enabled = toggle_audio.is_checked();
+                    toggle_audio_write.set_enabled(enabled);
+                    let prefs = {
+                        let mut st = state.blocking_write();
+                        st.audio_enabled = enabled;
+                        update_tooltip(&st);
+                        st.prefs()
+                    };
+                    let _ = save_prefs(&prefs);
+                    if enabled && !is_groq_key_configured() {
+                        show_toast(
+                            "Groq API Key Missing",
+                            "Set User env var GROQ_API_KEY_LANCLIP to enable audio transcription.",
+                            true,
+                        );
+                    }
+                } else if event.id == id_audio_write {
+                    let enabled = toggle_audio_write.is_checked();
+                    let prefs = {
+                        let mut st = state.blocking_write();
+                        st.audio_write_enabled = enabled;
+                        update_tooltip(&st);
                         st.prefs()
                     };
                     let _ = save_prefs(&prefs);

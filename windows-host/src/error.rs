@@ -42,6 +42,18 @@ pub enum AppError {
     #[error("Invalid or oversized image payload: {0}")]
     InvalidImage(String),
 
+    #[error("Audio transcription is disabled on host")]
+    AudioDisabled,
+
+    #[error("Invalid or oversized audio payload: {0}")]
+    InvalidAudio(String),
+
+    #[error("GROQ_API_KEY_LANCLIP environment variable is not configured")]
+    GroqKeyMissing,
+
+    #[error("Audio transcription failed")]
+    TranscriptionFailed,
+
     #[error("Too many failed authentication attempts")]
     RateLimited,
 
@@ -62,6 +74,10 @@ impl AppError {
             AppError::ReplayRejected => (StatusCode::CONFLICT, "REPLAY_REJECTED"),
             AppError::BadRequest(_) => (StatusCode::BAD_REQUEST, "BAD_REQUEST"),
             AppError::InvalidImage(_) => (StatusCode::BAD_REQUEST, "INVALID_IMAGE"),
+            AppError::AudioDisabled => (StatusCode::FORBIDDEN, "AUDIO_DISABLED"),
+            AppError::InvalidAudio(_) => (StatusCode::BAD_REQUEST, "INVALID_AUDIO"),
+            AppError::GroqKeyMissing => (StatusCode::SERVICE_UNAVAILABLE, "GROQ_KEY_MISSING"),
+            AppError::TranscriptionFailed => (StatusCode::BAD_GATEWAY, "TRANSCRIPTION_FAILED"),
             AppError::RateLimited => (StatusCode::TOO_MANY_REQUESTS, "RATE_LIMITED"),
             AppError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR"),
         }

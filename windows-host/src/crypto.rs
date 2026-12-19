@@ -27,6 +27,8 @@ pub const GCM_TAG_LEN: usize = 16;
 pub const FLAG_JPEG: u8 = 0x01;
 pub const FLAG_WEBP: u8 = 0x02;
 pub const FLAG_PING: u8 = 0x04;
+pub const FLAG_AUDIO_WAV: u8 = 0x08;
+pub const FLAG_BUNDLE_MEDIA: u8 = 0x10;
 
 pub const SID_LEN: usize = 16;
 pub const X25519_KEY_LEN: usize = 32;
@@ -69,6 +71,10 @@ pub struct HandshakeResponse {
     pub server_proof: String,
     #[serde(default)]
     pub max_image_kb: Option<u32>,
+    #[serde(default)]
+    pub audio_enabled: bool,
+    #[serde(default)]
+    pub audio_write_enabled: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -271,6 +277,8 @@ pub fn complete_server_handshake(
         server_nonce: URL_SAFE_NO_PAD.encode(server_nonce),
         server_proof: URL_SAFE_NO_PAD.encode(server_proof),
         max_image_kb: None,
+        audio_enabled: false,
+        audio_write_enabled: false,
     };
 
     Ok((k_c2s, k_s2c, sanitized_name, resp))
@@ -540,5 +548,61 @@ mod tests {
         let hdr = parse_lclp_header(&frame, FLAG_JPEG | FLAG_WEBP).unwrap();
         let res = decrypt_lclp_payload(&hdr, &frame, &k_c2s);
         assert!(matches!(res, Err(AppError::BadRequest(_))));
+    }
+
+    #[test]
+    fn audio_and_bundle_flags_use_identical_pq_lclp_aead_and_prevent_flag_downgrade() {
+        let sid = [0x11u8; SID_LEN];
+        let k_c2s: [u8; 32] = [
+            0xe2, 0x74, 0xd7, 0x02, 0xc6, 0x89, 0xba, 0x01, 0xe0, 0x05, 0xd7, 0x5a, 0xa9, 0x92,
+            0xa9, 0x27, 0xcd, 0x58, 0x26, 0x05, 0x96, 0xda, 0x35, 0x78, 0x67, 0xf5, 0x40, 0xc2,
+            0xc0, 0x00, 0x24, 0x36,
+        ];
+        let mask = FLAG_JPEG | FLAG_WEBP | FLAG_AUDIO_WAV | FLAG_BUNDLE_MEDIA;
+        let to_hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+
+        let audio_frame = build_lclp_frame_for_test(
+            FLAG_AUDIO_WAV,
+            &sid,
+            2,
+            [0x10, 0x20, 0x30, 0x40],
+            &k_c2s,
+            b"WAV",
+        );
+        let parsed_audio = parse_lclp_header(&audio_frame, mask).unwrap();
+        assert_eq!(parsed_audio.flags, FLAG_AUDIO_WAV);
+        assert_eq!(
+            &*decrypt_lclp_payload(&parsed_audio, &audio_frame, &k_c2s).unwrap(),
+            b"WAV"
+        );
+        // Save deterministic vector assertion string (verified bit-for-bit in Kotlin CryptoProtocolTest).
+        assert_eq!(to_hex(&audio_frame[0..6]), "4c434c500108");
+
+        let bundle_frame = build_lclp_frame_for_test(
+            FLAG_BUNDLE_MEDIA,
+            &sid,
+            3,
+            [0x50, 0x60, 0x70, 0x80],
+            &k_c2s,
+            b"BND",
+        );
+        let parsed_bundle = parse_lclp_header(&bundle_frame, mask).unwrap();
+        assert_eq!(parsed_bundle.flags, FLAG_BUNDLE_MEDIA);
+        assert_eq!(
+            &*decrypt_lclp_payload(&parsed_bundle, &bundle_frame, &k_c2s).unwrap(),
+            b"BND"
+        );
+        assert_eq!(to_hex(&bundle_frame[0..6]), "4c434c500110");
+
+        // Attempting to flip FLAG_BUNDLE_MEDIA -> FLAG_JPEG must fail AEAD authentication.
+        let mut flipped = bundle_frame.clone();
+        flipped[5] = FLAG_JPEG;
+        let hdr_flipped = parse_lclp_header(&flipped, mask).unwrap();
+        assert!(decrypt_lclp_payload(&hdr_flipped, &flipped, &k_c2s).is_err());
+
+        // Combined flag bits must be rejected by single-bit flag invariant.
+        let mut multi = bundle_frame;
+        multi[5] = FLAG_JPEG | FLAG_AUDIO_WAV;
+        assert!(parse_lclp_header(&multi, mask).is_err());
     }
 }

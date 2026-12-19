@@ -1,10 +1,16 @@
 package com.lanclip.app
 
 import android.Manifest
+import android.app.KeyguardManager
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
+import android.os.PowerManager
+import android.os.SystemClock
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -26,16 +32,50 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.lanclip.app.ui.CameraMode
+import com.lanclip.app.ui.ConnectionStatus
 import com.lanclip.app.ui.LanClipScreen
 import com.lanclip.app.ui.LanClipViewModel
 
 class MainActivity : ComponentActivity() {
+    companion object {
+        private const val RECONNECT_DEDUPE_WINDOW_MS = 500L
+    }
+
     private val viewModel: LanClipViewModel by viewModels()
+    private val keyguardManager: KeyguardManager? by lazy {
+        getSystemService(KeyguardManager::class.java)
+    }
+    private val powerManager: PowerManager? by lazy {
+        getSystemService(PowerManager::class.java)
+    }
+
+    private var hasCompletedInitialResume = false
+    private var wasStopped = false
+    private var wasScreenOffOrLocked = false
+    private var isUnlockReceiverRegistered = false
+    private var lastReconnectTriggerMs = 0L
+
+    private val screenLockReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_OFF -> {
+                    wasScreenOffOrLocked = true
+                    viewModel.onDeviceLocked()
+                }
+                Intent.ACTION_USER_PRESENT -> {
+                    if (!isDeviceLocked()) {
+                        triggerReconnect(forceReconnect = true)
+                    }
+                }
+            }
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
 
+        wasScreenOffOrLocked = isDeviceLocked()
         dispatchIncomingShareIntent(intent)
 
         setContent {
@@ -46,10 +86,18 @@ class MainActivity : ComponentActivity() {
                         PackageManager.PERMISSION_GRANTED
                 )
             }
+            var hasAudioPermission by remember {
+                mutableStateOf(
+                    ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+                        PackageManager.PERMISSION_GRANTED
+                )
+            }
             var pendingCameraModeName by rememberSaveable { mutableStateOf<String?>(null) }
+            var pendingAudioAction by rememberSaveable { mutableStateOf<String?>(null) }
             var permissionDenied by remember { mutableStateOf(false) }
+            var audioPermissionDenied by remember { mutableStateOf(false) }
 
-            val permissionLauncher = rememberLauncherForActivityResult(
+            val cameraPermissionLauncher = rememberLauncherForActivityResult(
                 contract = ActivityResultContracts.RequestPermission(),
                 onResult = { granted ->
                     hasCameraPermission = granted
@@ -60,7 +108,7 @@ class MainActivity : ComponentActivity() {
                     pendingCameraModeName = null
                     if (granted) {
                         when (requested) {
-                            CameraMode.CAPTURE -> viewModel.openCamera()
+                            CameraMode.CAPTURE -> viewModel.openCapture()
                             CameraMode.QR_SCAN -> viewModel.openQrScanner()
                             CameraMode.OFF, null -> Unit
                         }
@@ -68,36 +116,85 @@ class MainActivity : ComponentActivity() {
                 },
             )
 
-            val launchWithCameraPermission = { targetMode: CameraMode ->
-                if (hasCameraPermission) {
-                    when (targetMode) {
-                        CameraMode.CAPTURE -> viewModel.openCamera()
-                        CameraMode.QR_SCAN -> viewModel.openQrScanner()
-                        CameraMode.OFF -> viewModel.closeCamera()
+            val audioPermissionLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.RequestPermission(),
+                onResult = { granted ->
+                    hasAudioPermission = granted
+                    audioPermissionDenied = !granted
+                    val action = pendingAudioAction
+                    pendingAudioAction = null
+                    if (granted) {
+                        when (action) {
+                            "OPEN_AUDIO_ONLY" -> viewModel.openCapture()
+                            "START_RECORD" -> viewModel.startAudioRecording()
+                        }
+                    } else {
+                        viewModel.onAudioPermissionDenied()
                     }
+                },
+            )
+
+            val launchCapture = {
+                when {
+                    uiState.status !is ConnectionStatus.Connected -> viewModel.openCapture()
+                    uiState.cameraEnabled -> {
+                        if (hasCameraPermission) {
+                            viewModel.openCapture()
+                        } else {
+                            pendingCameraModeName = CameraMode.CAPTURE.name
+                            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                        }
+                    }
+                    uiState.audioEnabled -> {
+                        if (hasAudioPermission) {
+                            viewModel.openCapture()
+                        } else {
+                            pendingAudioAction = "OPEN_AUDIO_ONLY"
+                            audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        }
+                    }
+                    else -> viewModel.openCapture()
+                }
+            }
+
+            val launchQrScan = {
+                if (hasCameraPermission) {
+                    viewModel.openQrScanner()
                 } else {
-                    pendingCameraModeName = targetMode.name
-                    permissionLauncher.launch(Manifest.permission.CAMERA)
+                    pendingCameraModeName = CameraMode.QR_SCAN.name
+                    cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                }
+            }
+
+            val launchStartRecording = {
+                if (hasAudioPermission) {
+                    viewModel.startAudioRecording()
+                } else {
+                    pendingAudioAction = "START_RECORD"
+                    audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                 }
             }
 
             val lifecycleOwner = LocalLifecycleOwner.current
             DisposableEffect(lifecycleOwner) {
                 val observer = LifecycleEventObserver { _, event ->
-                    when (event) {
-                        Lifecycle.Event.ON_RESUME -> {
-                            val granted = ContextCompat.checkSelfPermission(
-                                this@MainActivity,
-                                Manifest.permission.CAMERA,
-                            ) == PackageManager.PERMISSION_GRANTED
-                            hasCameraPermission = granted
-                            if (granted) {
-                                permissionDenied = false
-                            }
-                            viewModel.onResume()
+                    if (event == Lifecycle.Event.ON_RESUME) {
+                        val camGranted = ContextCompat.checkSelfPermission(
+                            this@MainActivity,
+                            Manifest.permission.CAMERA,
+                        ) == PackageManager.PERMISSION_GRANTED
+                        hasCameraPermission = camGranted
+                        if (camGranted) {
+                            permissionDenied = false
                         }
-                        Lifecycle.Event.ON_STOP -> viewModel.onStop()
-                        else -> Unit
+                        val audioGranted = ContextCompat.checkSelfPermission(
+                            this@MainActivity,
+                            Manifest.permission.RECORD_AUDIO,
+                        ) == PackageManager.PERMISSION_GRANTED
+                        hasAudioPermission = audioGranted
+                        if (audioGranted) {
+                            audioPermissionDenied = false
+                        }
                     }
                 }
                 lifecycleOwner.lifecycle.addObserver(observer)
@@ -111,15 +208,22 @@ class MainActivity : ComponentActivity() {
                     uiState = uiState,
                     hasCameraPermission = hasCameraPermission,
                     permissionDenied = permissionDenied,
-                    onOpenCamera = { launchWithCameraPermission(CameraMode.CAPTURE) },
-                    onOpenQrScan = { launchWithCameraPermission(CameraMode.QR_SCAN) },
+                    hasAudioPermission = hasAudioPermission,
+                    audioPermissionDenied = audioPermissionDenied,
+                    onOpenCamera = launchCapture,
+                    onOpenQrScan = launchQrScan,
                     onCloseCamera = { viewModel.closeCamera() },
                     onCameraError = { msg -> viewModel.closeCamera(msg) },
                     onCameraInteraction = viewModel::onCameraInteraction,
                     onToggleFlash = viewModel::toggleFlash,
                     onCapture = viewModel::captureAndSend,
+                    onToggleCameraEnabled = viewModel::setCameraEnabled,
+                    onToggleAudioEnabled = viewModel::setAudioEnabled,
                     onToggleCropCamera = viewModel::setCropAfterCameraCapture,
                     onToggleCropGallery = viewModel::setCropAfterGalleryShare,
+                    onStartRecording = launchStartRecording,
+                    onStopRecording = viewModel::stopAudioRecording,
+                    onDiscardRecording = viewModel::discardAudioRecording,
                     onConfirmCrop = viewModel::confirmCrop,
                     onCancelCrop = viewModel::cancelCrop,
                     onQrDecoded = viewModel::onQrDecoded,
@@ -130,6 +234,85 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (!isUnlockReceiverRegistered) {
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_USER_PRESENT)
+                addAction(Intent.ACTION_SCREEN_OFF)
+            }
+            ContextCompat.registerReceiver(
+                this,
+                screenLockReceiver,
+                filter,
+                ContextCompat.RECEIVER_EXPORTED,
+            )
+            isUnlockReceiverRegistered = true
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (isDeviceLocked()) {
+            wasScreenOffOrLocked = true
+            viewModel.onDeviceLocked()
+            return
+        }
+        if (!hasCompletedInitialResume) {
+            triggerReconnect(forceReconnect = false)
+        } else if (wasStopped || wasScreenOffOrLocked) {
+            triggerReconnect(forceReconnect = true)
+        } else {
+            viewModel.refreshConnectionStatus()
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus) {
+            if (isDeviceLocked()) {
+                wasScreenOffOrLocked = true
+                viewModel.onDeviceLocked()
+            }
+        } else if (wasScreenOffOrLocked && !isDeviceLocked()) {
+            triggerReconnect(forceReconnect = true)
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        wasStopped = true
+        if (isDeviceLocked()) {
+            wasScreenOffOrLocked = true
+        }
+        if (isUnlockReceiverRegistered) {
+            unregisterReceiver(screenLockReceiver)
+            isUnlockReceiverRegistered = false
+        }
+        viewModel.onStop()
+    }
+
+    private fun isDeviceLocked(): Boolean {
+        val keyguardLocked = keyguardManager?.isKeyguardLocked == true
+        val screenOff = powerManager?.isInteractive == false
+        return keyguardLocked || screenOff
+    }
+
+    private fun triggerReconnect(forceReconnect: Boolean) {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastReconnectTriggerMs < RECONNECT_DEDUPE_WINDOW_MS) {
+            wasStopped = false
+            wasScreenOffOrLocked = false
+            hasCompletedInitialResume = true
+            return
+        }
+        lastReconnectTriggerMs = now
+        wasStopped = false
+        wasScreenOffOrLocked = false
+        hasCompletedInitialResume = true
+        viewModel.onAppOpenedOrUnlocked(forceReconnect = forceReconnect)
     }
 
     override fun onNewIntent(intent: Intent) {

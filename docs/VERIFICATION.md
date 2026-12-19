@@ -114,3 +114,26 @@ Replace `<LAN_IP>` and `<PORT>` (default `54821`) with the bound address printed
 
 7. **Pre-Auth Rate Limiting (`429 Too Many Requests`):**
    - Send 6 consecutive invalid `/v1/handshake` or `/v1/ping` requests from the same LAN IP within 60 seconds; the 6th attempt returns `429 Too Many Requests` (`RATE_LIMITED`).
+
+---
+
+## 5. Camera/Audio Modes & Groq Whisper Verification
+
+1. **Settings Guard & Disabled Mode:**
+   - In Android **Settings**, try turning off both **Camera** and **Audio**; verify the last remaining toggle stays ON with a warning message.
+   - Switch Windows tray mode to **Disabled**; verify Android displays **Host Disabled on PC** and blocks **Capture** (both Camera and Audio-only) while **Scan Pairing QR** and Retry remain accessible.
+2. **Camera-Only & Gallery Share:**
+   - Camera ON, Audio OFF, Crop OFF: verify **Capture** sends immediately without the review screen.
+   - Camera ON, Audio ON, Crop OFF: verify **Capture** (and Gallery Share) opens the **Review & Voice** layout.
+3. **Audio-Only Mode (No `CAMERA` Permission Required):**
+   - Camera OFF, Audio ON: verify **Capture** requests only `RECORD_AUDIO`, opens **Voice Note**, records up to 120s, and sends `FLAG_AUDIO_WAV`.
+   - With Windows **Enable Audio Transcription (Groq)** OFF: verify `403 AUDIO_DISABLED` and zero Groq call in `lanclip.log`.
+   - With Windows Audio ON and pure silence recorded: verify skipped cleanly without hallucinated text.
+   - With Windows Audio ON and speech recorded: verify `Copy Only` copies text and `Copy & Auto-Paste` pastes text into the focused window.
+4. **Bundle Mode (`Image + Audio`) & Zero-LLM Guarantee:**
+   - Enable **Camera** and **Audio** on Android, snap a photo, attach a voice note, and send with Windows **Write Audio Text with Image** OFF -> verify image arrives, `audio_status` is `"ignored"`, and `lanclip.log` shows zero Groq request.
+   - Turn **Write Audio Text with Image** ON: in `Copy Only`, verify `CF_DIB` and `CF_UNICODETEXT` are both written; in `Copy & Auto-Paste`, focus an AI chat input (Gemini/ChatGPT) and verify the image pastes first followed by the transcribed text after `~350ms`.
+5. **Failure Isolation & Privacy Log Audit:**
+   - Lock the phone mid-recording and confirm the OS microphone indicator turns off immediately.
+   - Unset `GROQ_API_KEY_LANCLIP` (or disconnect PC internet) and send an image+audio bundle -> verify the image still arrives safely with a warning toast.
+   - Inspect `%LOCALAPPDATA%\LanClip\lanclip.log` and confirm zero API key values, raw audio bytes, or transcript text appear.

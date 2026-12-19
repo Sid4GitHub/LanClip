@@ -1,8 +1,10 @@
 #![windows_subsystem = "windows"]
 
+mod audio;
 mod clipboard;
 mod crypto;
 mod error;
+mod groq_client;
 mod network;
 mod notify;
 mod persistence;
@@ -233,6 +235,8 @@ fn run_app() -> Result<()> {
         notifications_enabled: prefs.notifications_enabled,
         max_image_kb: prefs.max_image_kb,
         save_to_documents: prefs.save_to_documents,
+        audio_enabled: prefs.audio_enabled,
+        audio_write_enabled: prefs.audio_write_enabled,
         host_name: computer_name(),
         bound_ip: adapter.ip,
         netmask: adapter.netmask,
