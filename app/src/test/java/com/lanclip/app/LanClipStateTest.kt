@@ -1,6 +1,7 @@
 package com.lanclip.app
 
 import com.lanclip.app.network.ImageSendResult
+import com.lanclip.app.network.PingResult
 import com.lanclip.app.ui.CameraMode
 import com.lanclip.app.ui.ConnectionStatus
 import com.lanclip.app.ui.CropSource
@@ -290,5 +291,144 @@ class LanClipStateTest {
             cropSourceForReturn = null,
         )
         assertEquals(CameraMode.QR_SCAN, qrAfterUnreachable.cameraMode)
+    }
+
+    @Test
+    fun cannotDisableBothCameraAndAudioSimultaneously() {
+        val camOnly = LanClipUiState(cameraEnabled = true, audioEnabled = false)
+        val (blockedCam, okCam) = LanClipStateTransitions.toggleCameraEnabled(camOnly, false)
+        assertFalse(okCam)
+        assertTrue(blockedCam.cameraEnabled)
+        assertNotNull(blockedCam.feedbackMessage)
+
+        val (enabledAudio, okAudioOn) = LanClipStateTransitions.toggleAudioEnabled(camOnly, true)
+        assertTrue(okAudioOn)
+        assertTrue(enabledAudio.cameraEnabled && enabledAudio.audioEnabled)
+
+        val (audioOnly, okCamOff) = LanClipStateTransitions.toggleCameraEnabled(enabledAudio, false)
+        assertTrue(okCamOff)
+        assertFalse(audioOnly.cameraEnabled)
+        assertTrue(audioOnly.audioEnabled)
+
+        val (blockedAudio, okAudioOff) = LanClipStateTransitions.toggleAudioEnabled(audioOnly, false)
+        assertFalse(okAudioOff)
+        assertTrue(blockedAudio.audioEnabled)
+        assertNotNull(blockedAudio.feedbackMessage)
+    }
+
+    @Test
+    fun disabledHostModeBlocksCaptureOnPingAndSend() {
+        val disabledStatus = LanClipStateTransitions.mapPingResult(
+            host = "WIN-PC",
+            res = PingResult.Connected(
+                hostMode = "disabled",
+                maxImageKb = 500,
+                hostAudioEnabled = true,
+                hostAudioWriteEnabled = true,
+            ),
+        )
+        assertEquals(ConnectionStatus.Unreachable("WIN-PC", "DISABLED"), disabledStatus)
+
+        val blocked = LanClipStateTransitions.openCamera(
+            LanClipUiState(status = disabledStatus, cameraEnabled = false, audioEnabled = true),
+        )
+        assertEquals(CameraMode.OFF, blocked.cameraMode)
+        assertNotNull(blocked.feedbackMessage)
+
+        val afterDisabledSend = LanClipStateTransitions.applySendResult(
+            state = LanClipUiState(
+                status = ConnectionStatus.Connected("WIN-PC", "copy_only"),
+                cameraMode = CameraMode.CAPTURE,
+                flashEnabled = true,
+            ),
+            host = "WIN-PC",
+            sendResult = ImageSendResult.Rejected("Host is currently in Disabled mode", errorCode = "DISABLED"),
+            summaryNoun = "voice note",
+            cropSourceForReturn = CropSource.AUDIO_ONLY,
+        )
+        assertEquals(ConnectionStatus.Unreachable("WIN-PC", "DISABLED"), afterDisabledSend.status)
+        assertEquals(CameraMode.OFF, afterDisabledSend.cameraMode)
+        assertFalse(afterDisabledSend.flashEnabled)
+        assertEquals("Host disabled on PC", afterDisabledSend.feedbackMessage)
+    }
+
+    @Test
+    fun audioOnlyCancelAndOpenKeepCameraOff() {
+        val connectedAudioOnly = LanClipUiState(
+            status = ConnectionStatus.Connected("HOST", "copy_only"),
+            cameraEnabled = false,
+            audioEnabled = true,
+        )
+        val afterOpen = LanClipStateTransitions.openCamera(connectedAudioOnly)
+        assertEquals(CameraMode.OFF, afterOpen.cameraMode)
+        assertNull(afterOpen.feedbackMessage)
+
+        assertEquals(
+            CameraMode.OFF,
+            LanClipStateTransitions.cameraModeAfterCropCancel(
+                source = CropSource.AUDIO_ONLY,
+                status = ConnectionStatus.Connected("HOST", "copy_only"),
+                cameraEnabled = true,
+            ),
+        )
+        assertEquals(
+            CameraMode.OFF,
+            LanClipStateTransitions.cameraModeAfterCropCancel(
+                source = CropSource.CAMERA,
+                status = ConnectionStatus.Connected("HOST", "copy_only"),
+                cameraEnabled = false,
+            ),
+        )
+    }
+
+    @Test
+    fun applySendResultReportsAudioOutcomesAccurately() {
+        val base = LanClipUiState(status = ConnectionStatus.Connected("PC", "copy_only"))
+
+        val transcribedBundle = LanClipStateTransitions.applySendResult(
+            state = base,
+            host = "PC",
+            sendResult = ImageSendResult.Success("pasted", 500, audioStatus = "transcribed"),
+            summaryNoun = "snap",
+            cropSourceForReturn = CropSource.CAMERA,
+        )
+        assertEquals("Pasted image + text", transcribedBundle.feedbackMessage)
+
+        val transcribedAudioOnly = LanClipStateTransitions.applySendResult(
+            state = base,
+            host = "PC",
+            sendResult = ImageSendResult.Success("copied", 500, audioStatus = "transcribed"),
+            summaryNoun = "voice note",
+            cropSourceForReturn = CropSource.AUDIO_ONLY,
+        )
+        assertEquals("Copied voice text", transcribedAudioOnly.feedbackMessage)
+
+        val ignoredBundle = LanClipStateTransitions.applySendResult(
+            state = base,
+            host = "PC",
+            sendResult = ImageSendResult.Success("copied", 500, audioStatus = "ignored"),
+            summaryNoun = "snap",
+            cropSourceForReturn = CropSource.CAMERA,
+        )
+        assertEquals("Copied to PC (audio ignored)", ignoredBundle.feedbackMessage)
+
+        val silenceOnly = LanClipStateTransitions.applySendResult(
+            state = base,
+            host = "PC",
+            sendResult = ImageSendResult.Success("skipped", 500, audioStatus = "silence"),
+            summaryNoun = "voice note",
+            cropSourceForReturn = CropSource.AUDIO_ONLY,
+        )
+        assertEquals("No speech detected — skipped", silenceOnly.feedbackMessage)
+        assertEquals("Last voice note skipped (no speech)", silenceOnly.lastCaptureSummary)
+
+        val audioDisabled = LanClipStateTransitions.applySendResult(
+            state = base,
+            host = "PC",
+            sendResult = ImageSendResult.Rejected("disabled", errorCode = "AUDIO_DISABLED"),
+            summaryNoun = "voice note",
+            cropSourceForReturn = CropSource.AUDIO_ONLY,
+        )
+        assertEquals("Audio transcription is disabled on PC", audioDisabled.feedbackMessage)
     }
 }

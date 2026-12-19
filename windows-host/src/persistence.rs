@@ -36,6 +36,10 @@ pub struct HostPrefs {
     pub max_image_kb: Option<u32>,
     #[serde(default)]
     pub save_to_documents: bool,
+    #[serde(default)]
+    pub audio_enabled: bool,
+    #[serde(default)]
+    pub audio_write_enabled: bool,
 }
 
 impl Default for HostPrefs {
@@ -44,6 +48,8 @@ impl Default for HostPrefs {
             notifications_enabled: true,
             max_image_kb: None,
             save_to_documents: false,
+            audio_enabled: false,
+            audio_write_enabled: false,
         }
     }
 }
@@ -234,11 +240,21 @@ mod tests {
         assert!(!legacy.notifications_enabled);
         assert_eq!(legacy.max_image_kb, None);
         assert!(!legacy.save_to_documents);
+        assert!(!legacy.audio_enabled);
+        assert!(!legacy.audio_write_enabled);
 
-        let low: HostPrefs = serde_json::from_str(r#"{"notifications_enabled":true,"max_image_kb":10,"save_to_documents":true}"#).unwrap();
+        let low: HostPrefs = serde_json::from_str(
+            r#"{"notifications_enabled":true,"max_image_kb":10,"save_to_documents":true,"audio_enabled":true,"audio_write_enabled":true}"#,
+        )
+        .unwrap();
         assert_eq!(clamp_image_kb(low.max_image_kb), Some(50));
         assert!(low.save_to_documents);
+        assert!(low.audio_enabled);
+        assert!(low.audio_write_enabled);
 
-        assert!(!HostPrefs::default().save_to_documents);
+        let defaults = HostPrefs::default();
+        assert!(!defaults.save_to_documents);
+        assert!(!defaults.audio_enabled);
+        assert!(!defaults.audio_write_enabled);
     }
 }

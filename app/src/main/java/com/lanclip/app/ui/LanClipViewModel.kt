@@ -8,6 +8,10 @@ import android.os.Build
 import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.lanclip.app.audio.AudioPayload
+import com.lanclip.app.audio.AudioPayloadRecorder
+import com.lanclip.app.audio.AudioRecordOutcome
+import com.lanclip.app.audio.MediaBundleEncoder
 import com.lanclip.app.camera.CameraXImagePayloadProvider
 import com.lanclip.app.camera.CaptureQueue
 import com.lanclip.app.camera.CapturedRawFrame
@@ -19,6 +23,7 @@ import com.lanclip.app.camera.NormalizedCropRect
 import com.lanclip.app.camera.ReserveOutcome
 import com.lanclip.app.camera.SHUTTER_COOLDOWN_MS
 import com.lanclip.app.camera.SharedImageDecoder
+import com.lanclip.app.crypto.FrameCipher
 import com.lanclip.app.crypto.PairingQrData
 import com.lanclip.app.crypto.SessionStore
 import com.lanclip.app.network.ImageSendResult
@@ -55,11 +60,12 @@ enum class CameraMode {
 enum class CropSource {
     CAMERA,
     GALLERY_SHARE,
+    AUDIO_ONLY,
 }
 
 class PendingCropState(
     val id: Long,
-    val bitmap: Bitmap,
+    val bitmap: Bitmap?,
     val source: CropSource,
 )
 
@@ -85,6 +91,14 @@ data class LanClipUiState(
     val flashEnabled: Boolean = false,
     val cropAfterCameraCapture: Boolean = false,
     val cropAfterGalleryShare: Boolean = false,
+    val cameraEnabled: Boolean = true,
+    val audioEnabled: Boolean = false,
+    val hostAudioEnabled: Boolean = false,
+    val hostAudioWriteEnabled: Boolean = false,
+    val isRecordingAudio: Boolean = false,
+    val audioDurationMs: Long = 0L,
+    val audioAmplitude: Float = 0f,
+    val recordedAudioBytes: Int = 0,
     val pendingCrop: PendingCropState? = null,
     val maxImageKb: Int? = null,
     val shutterFlashTick: Long = 0L,
@@ -100,10 +114,41 @@ data class LanClipUiState(
 internal object LanClipStateTransitions {
     fun openCamera(state: LanClipUiState): LanClipUiState =
         if (state.status is ConnectionStatus.Connected) {
-            state.copy(cameraMode = CameraMode.CAPTURE)
+            if (state.cameraEnabled) {
+                state.copy(cameraMode = CameraMode.CAPTURE)
+            } else {
+                state.copy(cameraMode = CameraMode.OFF)
+            }
         } else {
-            state.copy(feedbackMessage = "Pair and connect to your PC before opening the camera")
+            state.copy(feedbackMessage = "Pair and connect to your PC before capturing")
         }
+
+    fun toggleCameraEnabled(state: LanClipUiState, enabled: Boolean): Pair<LanClipUiState, Boolean> {
+        if (!enabled && !state.audioEnabled) {
+            return state.copy(feedbackMessage = "Keep at least Camera or Audio enabled") to false
+        }
+        return state.copy(cameraEnabled = enabled) to true
+    }
+
+    fun toggleAudioEnabled(state: LanClipUiState, enabled: Boolean): Pair<LanClipUiState, Boolean> {
+        if (!enabled && !state.cameraEnabled) {
+            return state.copy(feedbackMessage = "Keep at least Camera or Audio enabled") to false
+        }
+        return state.copy(audioEnabled = enabled) to true
+    }
+
+    fun mapPingResult(host: String, res: PingResult): ConnectionStatus = when (res) {
+        is PingResult.Connected -> {
+            if (res.hostMode == "disabled") {
+                ConnectionStatus.Unreachable(host, "DISABLED")
+            } else {
+                ConnectionStatus.Connected(host, res.hostMode)
+            }
+        }
+        PingResult.SessionExpired -> ConnectionStatus.SessionExpired(host)
+        is PingResult.Forbidden -> ConnectionStatus.Unreachable(host, res.reason)
+        PingResult.Unreachable -> ConnectionStatus.Unreachable(host, "Timeout")
+    }
 
     fun openQrScanner(state: LanClipUiState): LanClipUiState =
         state.copy(cameraMode = CameraMode.QR_SCAN, flashEnabled = false)
@@ -118,8 +163,12 @@ internal object LanClipStateTransitions {
 
     fun cameraModeAfterCropConfirm(): CameraMode = CameraMode.OFF
 
-    fun cameraModeAfterCropCancel(source: CropSource, status: ConnectionStatus): CameraMode =
-        if (source == CropSource.CAMERA && status is ConnectionStatus.Connected) {
+    fun cameraModeAfterCropCancel(
+        source: CropSource,
+        status: ConnectionStatus,
+        cameraEnabled: Boolean = true,
+    ): CameraMode =
+        if (source == CropSource.CAMERA && status is ConnectionStatus.Connected && cameraEnabled) {
             CameraMode.CAPTURE
         } else {
             CameraMode.OFF
@@ -169,18 +218,37 @@ internal object LanClipStateTransitions {
         return when (sendResult) {
             is ImageSendResult.Success -> {
                 val isPasted = sendResult.status == "pasted"
-                val msg = if (isPasted) "Pasted to PC" else "Copied to PC"
-                val summary = if (isPasted) {
-                    "Last $summaryNoun pasted to $host"
-                } else {
-                    "Last $summaryNoun copied to $host"
+                val isSkipped = sendResult.status == "skipped"
+                val audioStatus = sendResult.audioStatus
+                val msg = when {
+                    isSkipped && audioStatus == "silence" -> "No speech detected — skipped"
+                    audioStatus == "transcribed" && summaryNoun == "voice note" ->
+                        if (isPasted) "Pasted voice text" else "Copied voice text"
+                    audioStatus == "transcribed" ->
+                        if (isPasted) "Pasted image + text" else "Copied image + text"
+                    audioStatus == "ignored" ->
+                        if (isPasted) "Pasted to PC (audio ignored)" else "Copied to PC (audio ignored)"
+                    audioStatus == "key_missing" -> "Image sent (Groq key missing)"
+                    audioStatus == "failed" -> "Image sent (audio failed)"
+                    audioStatus == "silence" -> "Image sent (no speech)"
+                    isPasted -> "Pasted to PC"
+                    else -> "Copied to PC"
+                }
+                val summary = when {
+                    isSkipped && audioStatus == "silence" -> "Last voice note skipped (no speech)"
+                    audioStatus == "transcribed" && summaryNoun == "voice note" ->
+                        if (isPasted) "Last voice note pasted to $host" else "Last voice note copied to $host"
+                    audioStatus == "transcribed" ->
+                        if (isPasted) "Last $summaryNoun + voice pasted to $host" else "Last $summaryNoun + voice copied to $host"
+                    isPasted -> "Last $summaryNoun pasted to $host"
+                    else -> "Last $summaryNoun copied to $host"
                 }
                 state.copy(
                     status = ConnectionStatus.Connected(
                         host,
                         if (isPasted) "auto_paste" else "copy_only",
                     ),
-                    maxImageKb = sendResult.maxImageKb,
+                    maxImageKb = sendResult.maxImageKb ?: state.maxImageKb,
                     pendingCrop = nextPendingCrop,
                     cameraMode = returnCameraMode ?: state.cameraMode,
                     flashEnabled = returnFlashEnabled,
@@ -197,12 +265,30 @@ internal object LanClipStateTransitions {
                 isShutterCooldown = false,
                 feedbackMessage = "Session expired — scan QR to re-pair",
             )
-            is ImageSendResult.Rejected -> state.copy(
-                pendingCrop = nextPendingCrop,
-                cameraMode = returnCameraMode ?: state.cameraMode,
-                flashEnabled = returnFlashEnabled,
-                feedbackMessage = "Host rejected: ${sendResult.message}",
-            )
+            is ImageSendResult.Rejected -> {
+                if (sendResult.errorCode == "DISABLED") {
+                    state.copy(
+                        status = ConnectionStatus.Unreachable(host, "DISABLED"),
+                        pendingCrop = if (cropSourceForReturn != null) null else state.pendingCrop,
+                        cameraMode = CameraMode.OFF,
+                        flashEnabled = false,
+                        isShutterCooldown = false,
+                        feedbackMessage = "Host disabled on PC",
+                    )
+                } else {
+                    val rejectedMsg = when (sendResult.errorCode) {
+                        "AUDIO_DISABLED" -> "Audio transcription is disabled on PC"
+                        "GROQ_KEY_MISSING" -> "Set GROQ_API_KEY_LANCLIP on your PC first"
+                        else -> "Host rejected: ${sendResult.message}"
+                    }
+                    state.copy(
+                        pendingCrop = nextPendingCrop,
+                        cameraMode = returnCameraMode ?: state.cameraMode,
+                        flashEnabled = returnFlashEnabled,
+                        feedbackMessage = rejectedMsg,
+                    )
+                }
+            }
             ImageSendResult.Unreachable -> {
                 val shouldCloseCapture = state.cameraMode == CameraMode.CAPTURE
                 val nextCameraMode = when {
@@ -236,6 +322,7 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
     private val sessionStore = SessionStore(application)
     private val wifiMonitor = WifiNetworkMonitor(application)
     private val client = LanClipClient()
+    private val audioRecorder = AudioPayloadRecorder()
 
     private val cameraCaptureExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "lanclip-capture").apply {
@@ -266,6 +353,8 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
     private var captureJob: Job? = null
     private var queueWorkerJob: Job? = null
     private var pairingJob: Job? = null
+    private var audioRecordJob: Job? = null
+    private var recordedAudio: AudioPayload? = null
     private var refreshGeneration: Long = 0L
     private var openCameraGeneration: Long = 0L
     private var activeRefreshNetworkHandle: Long? = null
@@ -281,7 +370,23 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
                     it.copy(
                         cropAfterCameraCapture = prefs.cropAfterCameraCapture,
                         cropAfterGalleryShare = prefs.cropAfterGalleryShare,
+                        cameraEnabled = prefs.cameraEnabled,
+                        audioEnabled = prefs.audioEnabled,
                     )
+                }
+            }
+        }
+        viewModelScope.launch {
+            audioRecorder.amplitude.collect { amp ->
+                if (_uiState.value.isRecordingAudio) {
+                    _uiState.update { it.copy(audioAmplitude = amp) }
+                }
+            }
+        }
+        viewModelScope.launch {
+            audioRecorder.elapsedMs.collect { ms ->
+                if (_uiState.value.isRecordingAudio) {
+                    _uiState.update { it.copy(audioDurationMs = ms) }
                 }
             }
         }
@@ -303,6 +408,7 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
     }
 
     override fun onCleared() {
+        discardAudioRecording()
         idleCloseJob?.cancel()
         feedbackJob?.cancel()
         cooldownJob?.cancel()
@@ -341,6 +447,7 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun onDeviceLocked() {
+        stopAudioRecording()
         openCameraJob?.cancel()
         openCameraJob = null
         openCameraGeneration++
@@ -361,6 +468,7 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun onStop() {
+        stopAudioRecording()
         openCameraJob?.cancel()
         openCameraJob = null
         openCameraGeneration++
@@ -381,6 +489,34 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
         _uiState.update { it.copy(cropAfterGalleryShare = enabled) }
         viewModelScope.launch {
             sessionStore.setCropAfterGalleryShare(enabled)
+        }
+    }
+
+    fun setCameraEnabled(enabled: Boolean) {
+        var accepted = false
+        _uiState.update { state ->
+            val (next, ok) = LanClipStateTransitions.toggleCameraEnabled(state, enabled)
+            accepted = ok
+            next
+        }
+        if (accepted) {
+            viewModelScope.launch { sessionStore.setCameraEnabled(enabled) }
+        } else {
+            scheduleFeedbackClear()
+        }
+    }
+
+    fun setAudioEnabled(enabled: Boolean) {
+        var accepted = false
+        _uiState.update { state ->
+            val (next, ok) = LanClipStateTransitions.toggleAudioEnabled(state, enabled)
+            accepted = ok
+            next
+        }
+        if (accepted) {
+            viewModelScope.launch { sessionStore.setAudioEnabled(enabled) }
+        } else {
+            scheduleFeedbackClear()
         }
     }
 
@@ -503,16 +639,19 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
                 if (res is PingResult.SessionExpired) {
                     clearExpiredSession = true
                 }
-                computedStatus = when (res) {
-                    is PingResult.Connected -> ConnectionStatus.Connected(activeSession.host, res.hostMode)
-                    PingResult.SessionExpired -> ConnectionStatus.SessionExpired(activeSession.host)
-                    is PingResult.Forbidden -> ConnectionStatus.Unreachable(activeSession.host, res.reason)
-                    PingResult.Unreachable -> ConnectionStatus.Unreachable(activeSession.host, "Timeout")
-                }
+                computedStatus = LanClipStateTransitions.mapPingResult(activeSession.host, res)
                 if (commitUnreachable || res !is PingResult.Unreachable) {
                     _uiState.update { state ->
-                        val nextMaxKb = if (res is PingResult.Connected) res.maxImageKb else state.maxImageKb
-                        state.copy(status = computedStatus, maxImageKb = nextMaxKb)
+                        if (res is PingResult.Connected) {
+                            state.copy(
+                                status = computedStatus,
+                                maxImageKb = res.maxImageKb,
+                                hostAudioEnabled = res.hostAudioEnabled,
+                                hostAudioWriteEnabled = res.hostAudioWriteEnabled,
+                            )
+                        } else {
+                            state.copy(status = computedStatus)
+                        }
                     }
                 }
             } finally {
@@ -561,7 +700,7 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
             else -> "Pair and connect to your PC before opening the camera"
         }
 
-    fun openCamera() {
+    fun openCapture() {
         val prev = _uiState.value
         if (prev.status !is ConnectionStatus.Connected) {
             val blocked = LanClipStateTransitions.openCamera(prev)
@@ -571,7 +710,7 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
             }
             return
         }
-        if (openCameraJob?.isActive == true) return
+        if (prev.pendingCrop != null || openCameraJob?.isActive == true) return
 
         val generation = ++openCameraGeneration
         openCameraJob = viewModelScope.launch {
@@ -606,16 +745,32 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
                     return@launch
                 }
 
-                val next = LanClipStateTransitions.openCamera(latest)
-                val remainingCooldown = captureQueue.remainingCooldownMs(SystemClock.elapsedRealtime())
-                _uiState.value = next.copy(
-                    isShutterCooldown = next.cameraMode == CameraMode.CAPTURE && remainingCooldown > 0L,
-                )
-                if (next.cameraMode == CameraMode.CAPTURE) {
-                    if (remainingCooldown > 0L) {
-                        startCooldownTimer(remainingCooldown)
+                if (latest.cameraEnabled) {
+                    val next = LanClipStateTransitions.openCamera(latest)
+                    val remainingCooldown = captureQueue.remainingCooldownMs(SystemClock.elapsedRealtime())
+                    _uiState.value = next.copy(
+                        isShutterCooldown = next.cameraMode == CameraMode.CAPTURE && remainingCooldown > 0L,
+                    )
+                    if (next.cameraMode == CameraMode.CAPTURE) {
+                        if (remainingCooldown > 0L) {
+                            startCooldownTimer(remainingCooldown)
+                        }
+                        restartIdleCloseTimer()
                     }
-                    restartIdleCloseTimer()
+                } else if (latest.audioEnabled && latest.pendingCrop == null) {
+                    discardAudioRecording()
+                    val audioOnlyState = PendingCropState(
+                        id = nextCropId++,
+                        bitmap = null,
+                        source = CropSource.AUDIO_ONLY,
+                    )
+                    _uiState.update {
+                        it.copy(
+                            cameraMode = CameraMode.OFF,
+                            flashEnabled = false,
+                            pendingCrop = audioOnlyState,
+                        )
+                    }
                 }
             } finally {
                 if (openCameraGeneration == generation) {
@@ -720,8 +875,10 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
                             it.copy(
                                 status = ConnectionStatus.Connected(newSession.host, "copy_only"),
                                 maxImageKb = outcome.maxImageKb,
+                                hostAudioEnabled = outcome.hostAudioEnabled,
+                                hostAudioWriteEnabled = outcome.hostAudioWriteEnabled,
                                 cameraMode = CameraMode.OFF,
-                                feedbackMessage = "Paired with ${newSession.host} — tap Open Camera to snap",
+                                feedbackMessage = "Paired with ${newSession.host} — tap Capture to begin",
                                 pairedSuccessTick = it.pairedSuccessTick + 1L,
                             )
                         }
@@ -756,7 +913,7 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
             return
         }
 
-        if (snapshot.cropAfterCameraCapture) {
+        if (snapshot.cropAfterCameraCapture || snapshot.audioEnabled) {
             captureForCrop(provider)
         } else {
             enqueueNonCropCapture(provider)
@@ -1060,14 +1217,106 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun startAudioRecording() {
+        val st = _uiState.value
+        if (st.pendingCrop == null || st.isCapturing || st.isRecordingAudio) return
+
+        discardAudioRecording()
+        _uiState.update {
+            it.copy(
+                isRecordingAudio = true,
+                audioDurationMs = 0L,
+                audioAmplitude = 0f,
+                recordedAudioBytes = 0,
+            )
+        }
+        audioRecordJob = viewModelScope.launch {
+            try {
+                when (val outcome = audioRecorder.recordUntilStopped(getApplication())) {
+                    is AudioRecordOutcome.Recorded -> {
+                        recordedAudio = outcome.payload
+                        _uiState.update {
+                            it.copy(
+                                isRecordingAudio = false,
+                                audioDurationMs = outcome.payload.durationMs,
+                                audioAmplitude = 0f,
+                                recordedAudioBytes = outcome.payload.wavBytes.size,
+                                feedbackMessage = if (outcome.silencedBySystem) {
+                                    "Microphone paused by another app"
+                                } else {
+                                    it.feedbackMessage
+                                },
+                            )
+                        }
+                        if (outcome.silencedBySystem) {
+                            scheduleFeedbackClear()
+                        }
+                    }
+                    is AudioRecordOutcome.Failed -> {
+                        _uiState.update {
+                            it.copy(
+                                isRecordingAudio = false,
+                                audioAmplitude = 0f,
+                                audioDurationMs = 0L,
+                                recordedAudioBytes = 0,
+                                feedbackMessage = outcome.message,
+                            )
+                        }
+                        scheduleFeedbackClear()
+                    }
+                    AudioRecordOutcome.Cancelled -> {
+                        _uiState.update {
+                            it.copy(
+                                isRecordingAudio = false,
+                                audioAmplitude = 0f,
+                            )
+                        }
+                    }
+                }
+            } finally {
+                _uiState.update { it.copy(isRecordingAudio = false, audioAmplitude = 0f) }
+            }
+        }
+    }
+
+    fun stopAudioRecording() {
+        audioRecorder.requestStop()
+    }
+
+    fun discardAudioRecording() {
+        audioRecorder.requestStop()
+        audioRecordJob?.cancel()
+        audioRecordJob = null
+        recordedAudio?.wipe()
+        recordedAudio = null
+        _uiState.update {
+            it.copy(
+                isRecordingAudio = false,
+                audioDurationMs = 0L,
+                audioAmplitude = 0f,
+                recordedAudioBytes = 0,
+            )
+        }
+    }
+
+    fun onAudioPermissionDenied() {
+        showFeedback("Microphone permission is required to record voice notes")
+    }
+
     fun confirmCrop(cropRect: NormalizedCropRect, rotationDegrees: Int = 0) {
         val currentState = _uiState.value
         val crop = currentState.pendingCrop ?: return
-        if (currentState.isCapturing) return
+        if (currentState.isCapturing || currentState.isRecordingAudio) return
+
+        val audioSnapshot = recordedAudio
+        if (crop.bitmap == null && audioSnapshot == null) {
+            showFeedback("Record audio before sending")
+            return
+        }
 
         captureJob?.cancel()
         captureJob = viewModelScope.launch {
-            val wifi = wifiMonitor.currentWifiNetwork()
+            val wifi = wifiMonitor.syncCurrentNetwork()
             if (wifi == null) {
                 showFeedback("Check Wi-Fi connection")
                 return@launch
@@ -1075,26 +1324,69 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
 
             _uiState.update { it.copy(isCapturing = true) }
             try {
-                val targetMaxKb = _uiState.value.maxImageKb
-                val payload = withContext(Dispatchers.Default) {
-                    ImagePayloadEncoder.encodeBitmap(
-                        source = crop.bitmap,
-                        maxImageKb = targetMaxKb,
-                        cropRect = cropRect,
-                        rotationDegrees = rotationDegrees,
+                val bitmap = crop.bitmap
+                if (bitmap == null) {
+                    val wavCopy = audioSnapshot!!.wavBytes.copyOf()
+                    val result = sendFrameBytes(
+                        wifi = wifi,
+                        frameFlag = FrameCipher.FLAG_AUDIO_WAV,
+                        plaintextBytes = wavCopy,
+                        summaryNoun = "voice note",
+                        cropSourceForReturn = crop.source,
                     )
+                    if (result is ImageSendResult.Success || result is ImageSendResult.SessionExpired ||
+                        (result is ImageSendResult.Rejected && result.errorCode == "DISABLED")
+                    ) {
+                        discardAudioRecording()
+                    }
+                } else {
+                    val targetMaxKb = _uiState.value.maxImageKb
+                    val imgPayload = withContext(Dispatchers.Default) {
+                        ImagePayloadEncoder.encodeBitmap(
+                            source = bitmap,
+                            maxImageKb = targetMaxKb,
+                            cropRect = cropRect,
+                            rotationDegrees = rotationDegrees,
+                        )
+                    }
+                    val summaryNoun = if (crop.source == CropSource.CAMERA) "snap" else "shared photo"
+                    if (audioSnapshot != null) {
+                        val bundleBytes = try {
+                            withContext(Dispatchers.Default) {
+                                MediaBundleEncoder.encode(
+                                    imageFlag = imgPayload.frameFlag,
+                                    imageBytes = imgPayload.bytes,
+                                    wavBytes = audioSnapshot.wavBytes,
+                                )
+                            }
+                        } finally {
+                            imgPayload.wipe()
+                        }
+                        val result = sendFrameBytes(
+                            wifi = wifi,
+                            frameFlag = FrameCipher.FLAG_BUNDLE_MEDIA,
+                            plaintextBytes = bundleBytes,
+                            summaryNoun = summaryNoun,
+                            cropSourceForReturn = crop.source,
+                        )
+                        if (result is ImageSendResult.Success || result is ImageSendResult.SessionExpired ||
+                            (result is ImageSendResult.Rejected && result.errorCode == "DISABLED")
+                        ) {
+                            discardAudioRecording()
+                        }
+                    } else {
+                        sendPreparedPayload(
+                            wifi = wifi,
+                            payload = imgPayload,
+                            summaryNoun = summaryNoun,
+                            cropSourceForReturn = crop.source,
+                        )
+                    }
                 }
-                val summaryNoun = if (crop.source == CropSource.CAMERA) "snap" else "shared photo"
-                sendPreparedPayload(
-                    wifi = wifi,
-                    payload = payload,
-                    summaryNoun = summaryNoun,
-                    cropSourceForReturn = crop.source,
-                )
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 _uiState.update {
-                    it.copy(feedbackMessage = "Crop error: ${e.message ?: "Failed"}")
+                    it.copy(feedbackMessage = "Send error: ${e.message ?: "Failed"}")
                 }
             } finally {
                 _uiState.update { it.copy(isCapturing = false) }
@@ -1112,8 +1404,13 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
         val crop = currentState.pendingCrop ?: return
         if (currentState.isCapturing) return
 
+        discardAudioRecording()
         _uiState.update { state ->
-            val nextMode = LanClipStateTransitions.cameraModeAfterCropCancel(crop.source, state.status)
+            val nextMode = LanClipStateTransitions.cameraModeAfterCropCancel(
+                source = crop.source,
+                status = state.status,
+                cameraEnabled = state.cameraEnabled,
+            )
             state.copy(
                 pendingCrop = null,
                 cameraMode = nextMode,
@@ -1130,6 +1427,7 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun handleSharedImage(uri: Uri) {
+        discardAudioRecording()
         shareJob?.cancel()
         captureJob?.cancel()
         cancelHardwareCaptureJobs()
@@ -1197,7 +1495,7 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
                 }
 
                 val decodedBitmap = SharedImageDecoder.decodeUriToUprightBitmap(getApplication(), uri)
-                if (_uiState.value.cropAfterGalleryShare) {
+                if (_uiState.value.cropAfterGalleryShare || _uiState.value.audioEnabled) {
                     val cropState = PendingCropState(
                         id = nextCropId++,
                         bitmap = decodedBitmap,
@@ -1242,6 +1540,26 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
         cropSourceForReturn: CropSource? = null,
     ): ImageSendResult? {
         return try {
+            sendFrameBytes(
+                wifi = wifi,
+                frameFlag = payload.frameFlag,
+                plaintextBytes = payload.bytes,
+                summaryNoun = summaryNoun,
+                cropSourceForReturn = cropSourceForReturn,
+            )
+        } finally {
+            payload.wipe()
+        }
+    }
+
+    private suspend fun sendFrameBytes(
+        wifi: Network,
+        frameFlag: Byte,
+        plaintextBytes: ByteArray,
+        summaryNoun: String,
+        cropSourceForReturn: CropSource? = null,
+    ): ImageSendResult? {
+        return try {
             wireSeqMutex.withLock {
                 val alloc = sessionStore.allocateNextSeqNum()
                 if (alloc == null) {
@@ -1264,8 +1582,8 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
                         wifiNetwork = wifi,
                         session = session,
                         seqNum = seqNum,
-                        imageFlag = payload.frameFlag,
-                        compressedPlaintext = payload.bytes,
+                        imageFlag = frameFlag,
+                        compressedPlaintext = plaintextBytes,
                     )
 
                     if (sendResult is ImageSendResult.SessionExpired) {
@@ -1287,11 +1605,12 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
                 }
             }
         } finally {
-            payload.wipe()
+            java.util.Arrays.fill(plaintextBytes, 0.toByte())
         }
     }
 
     fun unpairDevice() {
+        discardAudioRecording()
         openCameraJob?.cancel()
         openCameraJob = null
         openCameraGeneration++
@@ -1325,6 +1644,8 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
                     hardwareCapturesPending = 0,
                     queuedUploadCount = 0,
                     isProcessingSharedImage = false,
+                    hostAudioEnabled = false,
+                    hostAudioWriteEnabled = false,
                     lastCaptureSummary = null,
                     feedbackMessage = "Session keys wiped",
                 )

@@ -86,10 +86,18 @@ class MainActivity : ComponentActivity() {
                         PackageManager.PERMISSION_GRANTED
                 )
             }
+            var hasAudioPermission by remember {
+                mutableStateOf(
+                    ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+                        PackageManager.PERMISSION_GRANTED
+                )
+            }
             var pendingCameraModeName by rememberSaveable { mutableStateOf<String?>(null) }
+            var pendingAudioAction by rememberSaveable { mutableStateOf<String?>(null) }
             var permissionDenied by remember { mutableStateOf(false) }
+            var audioPermissionDenied by remember { mutableStateOf(false) }
 
-            val permissionLauncher = rememberLauncherForActivityResult(
+            val cameraPermissionLauncher = rememberLauncherForActivityResult(
                 contract = ActivityResultContracts.RequestPermission(),
                 onResult = { granted ->
                     hasCameraPermission = granted
@@ -100,7 +108,7 @@ class MainActivity : ComponentActivity() {
                     pendingCameraModeName = null
                     if (granted) {
                         when (requested) {
-                            CameraMode.CAPTURE -> viewModel.openCamera()
+                            CameraMode.CAPTURE -> viewModel.openCapture()
                             CameraMode.QR_SCAN -> viewModel.openQrScanner()
                             CameraMode.OFF, null -> Unit
                         }
@@ -108,18 +116,62 @@ class MainActivity : ComponentActivity() {
                 },
             )
 
-            val launchWithCameraPermission = { targetMode: CameraMode ->
-                if (targetMode == CameraMode.CAPTURE && uiState.status !is ConnectionStatus.Connected) {
-                    viewModel.openCamera()
-                } else if (hasCameraPermission) {
-                    when (targetMode) {
-                        CameraMode.CAPTURE -> viewModel.openCamera()
-                        CameraMode.QR_SCAN -> viewModel.openQrScanner()
-                        CameraMode.OFF -> viewModel.closeCamera()
+            val audioPermissionLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.RequestPermission(),
+                onResult = { granted ->
+                    hasAudioPermission = granted
+                    audioPermissionDenied = !granted
+                    val action = pendingAudioAction
+                    pendingAudioAction = null
+                    if (granted) {
+                        when (action) {
+                            "OPEN_AUDIO_ONLY" -> viewModel.openCapture()
+                            "START_RECORD" -> viewModel.startAudioRecording()
+                        }
+                    } else {
+                        viewModel.onAudioPermissionDenied()
                     }
+                },
+            )
+
+            val launchCapture = {
+                when {
+                    uiState.status !is ConnectionStatus.Connected -> viewModel.openCapture()
+                    uiState.cameraEnabled -> {
+                        if (hasCameraPermission) {
+                            viewModel.openCapture()
+                        } else {
+                            pendingCameraModeName = CameraMode.CAPTURE.name
+                            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                        }
+                    }
+                    uiState.audioEnabled -> {
+                        if (hasAudioPermission) {
+                            viewModel.openCapture()
+                        } else {
+                            pendingAudioAction = "OPEN_AUDIO_ONLY"
+                            audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        }
+                    }
+                    else -> viewModel.openCapture()
+                }
+            }
+
+            val launchQrScan = {
+                if (hasCameraPermission) {
+                    viewModel.openQrScanner()
                 } else {
-                    pendingCameraModeName = targetMode.name
-                    permissionLauncher.launch(Manifest.permission.CAMERA)
+                    pendingCameraModeName = CameraMode.QR_SCAN.name
+                    cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                }
+            }
+
+            val launchStartRecording = {
+                if (hasAudioPermission) {
+                    viewModel.startAudioRecording()
+                } else {
+                    pendingAudioAction = "START_RECORD"
+                    audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                 }
             }
 
@@ -127,13 +179,21 @@ class MainActivity : ComponentActivity() {
             DisposableEffect(lifecycleOwner) {
                 val observer = LifecycleEventObserver { _, event ->
                     if (event == Lifecycle.Event.ON_RESUME) {
-                        val granted = ContextCompat.checkSelfPermission(
+                        val camGranted = ContextCompat.checkSelfPermission(
                             this@MainActivity,
                             Manifest.permission.CAMERA,
                         ) == PackageManager.PERMISSION_GRANTED
-                        hasCameraPermission = granted
-                        if (granted) {
+                        hasCameraPermission = camGranted
+                        if (camGranted) {
                             permissionDenied = false
+                        }
+                        val audioGranted = ContextCompat.checkSelfPermission(
+                            this@MainActivity,
+                            Manifest.permission.RECORD_AUDIO,
+                        ) == PackageManager.PERMISSION_GRANTED
+                        hasAudioPermission = audioGranted
+                        if (audioGranted) {
+                            audioPermissionDenied = false
                         }
                     }
                 }
@@ -148,15 +208,22 @@ class MainActivity : ComponentActivity() {
                     uiState = uiState,
                     hasCameraPermission = hasCameraPermission,
                     permissionDenied = permissionDenied,
-                    onOpenCamera = { launchWithCameraPermission(CameraMode.CAPTURE) },
-                    onOpenQrScan = { launchWithCameraPermission(CameraMode.QR_SCAN) },
+                    hasAudioPermission = hasAudioPermission,
+                    audioPermissionDenied = audioPermissionDenied,
+                    onOpenCamera = launchCapture,
+                    onOpenQrScan = launchQrScan,
                     onCloseCamera = { viewModel.closeCamera() },
                     onCameraError = { msg -> viewModel.closeCamera(msg) },
                     onCameraInteraction = viewModel::onCameraInteraction,
                     onToggleFlash = viewModel::toggleFlash,
                     onCapture = viewModel::captureAndSend,
+                    onToggleCameraEnabled = viewModel::setCameraEnabled,
+                    onToggleAudioEnabled = viewModel::setAudioEnabled,
                     onToggleCropCamera = viewModel::setCropAfterCameraCapture,
                     onToggleCropGallery = viewModel::setCropAfterGalleryShare,
+                    onStartRecording = launchStartRecording,
+                    onStopRecording = viewModel::stopAudioRecording,
+                    onDiscardRecording = viewModel::discardAudioRecording,
                     onConfirmCrop = viewModel::confirmCrop,
                     onCancelCrop = viewModel::cancelCrop,
                     onQrDecoded = viewModel::onQrDecoded,

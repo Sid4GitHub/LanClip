@@ -149,4 +149,37 @@ class CryptoProtocolTest {
             HybridKemHandshake.parseQrJson(expiredJson, nowUnixSeconds = 1000L)
         }
     }
+
+    @Test
+    fun audioAndBundleFramesUseSamePqDerivedKeysAndLclpHeaderFormat() {
+        val sid = ByteArray(16) { 0x11 }
+        val kC2s = byteArrayOf(
+            0xe2.toByte(), 0x74, 0xd7.toByte(), 0x02, 0xc6.toByte(), 0x89.toByte(), 0xba.toByte(), 0x01,
+            0xe0.toByte(), 0x05, 0xd7.toByte(), 0x5a, 0xa9.toByte(), 0x92.toByte(), 0xa9.toByte(), 0x27,
+            0xcd.toByte(), 0x58, 0x26, 0x05, 0x96.toByte(), 0xda.toByte(), 0x35, 0x78,
+            0x67, 0xf5.toByte(), 0x40, 0xc2.toByte(), 0xc0.toByte(), 0x00, 0x24, 0x36,
+        )
+
+        val audioFrame = FrameCipher.buildEncryptedFrame(
+            flags = FrameCipher.FLAG_AUDIO_WAV,
+            sid = sid,
+            seqNum = 2L,
+            kC2s = kC2s,
+            plaintext = "WAV".toByteArray(Charsets.US_ASCII),
+            noncePrefixOverride = byteArrayOf(0x10, 0x20, 0x30, 0x40),
+        )
+        assertEquals("4c434c500108", audioFrame.copyOfRange(0, 6).toHex())
+        assertEquals(46 + 3 + 16, audioFrame.size)
+
+        val bundleFrame = FrameCipher.buildEncryptedFrame(
+            flags = FrameCipher.FLAG_BUNDLE_MEDIA,
+            sid = sid,
+            seqNum = 3L,
+            kC2s = kC2s,
+            plaintext = "BND".toByteArray(Charsets.US_ASCII),
+            noncePrefixOverride = byteArrayOf(0x50, 0x60, 0x70, 0x80.toByte()),
+        )
+        assertEquals("4c434c500110", bundleFrame.copyOfRange(0, 6).toHex())
+        assertEquals(46 + 3 + 16, bundleFrame.size)
+    }
 }

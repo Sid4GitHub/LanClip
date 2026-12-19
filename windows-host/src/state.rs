@@ -135,6 +135,8 @@ pub struct AppState {
     pub notifications_enabled: bool,
     pub max_image_kb: Option<u32>,
     pub save_to_documents: bool,
+    pub audio_enabled: bool,
+    pub audio_write_enabled: bool,
     pub host_name: String,
     pub bound_ip: Ipv4Addr,
     pub netmask: Ipv4Addr,
@@ -149,6 +151,8 @@ impl AppState {
             notifications_enabled: self.notifications_enabled,
             max_image_kb: self.max_image_kb,
             save_to_documents: self.save_to_documents,
+            audio_enabled: self.audio_enabled,
+            audio_write_enabled: self.audio_write_enabled,
         }
     }
 

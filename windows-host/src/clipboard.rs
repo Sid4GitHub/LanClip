@@ -14,7 +14,7 @@ use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
-use windows::Win32::System::Ole::CF_DIB;
+use windows::Win32::System::Ole::{CF_DIB, CF_UNICODETEXT};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
@@ -33,6 +33,8 @@ const MAX_DECODE_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
 const CLIPBOARD_OPEN_ATTEMPTS: usize = 5;
 const CLIPBOARD_RETRY_DELAY: Duration = Duration::from_millis(10);
 const PASTE_SETTLE_DELAY: Duration = Duration::from_millis(60);
+const DUAL_PASTE_SETTLE_DELAY: Duration = Duration::from_millis(100);
+const INTER_PASTE_DELAY: Duration = Duration::from_millis(350);
 
 pub fn target_max_edge_for_kb(max_kb: u32) -> u32 {
     let clamped = max_kb.clamp(50, 2900);
@@ -290,64 +292,166 @@ pub fn decode_to_dib_bytes(
     decode_and_process_image(encoded, format, max_image_kb, false).map(|(dib, _)| dib)
 }
 
+pub fn encode_utf16_nul(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity((text.len() + 1) * 2);
+    for unit in text.chars().filter(|&c| c != '\0').flat_map(|c| {
+        let mut buf = [0u16; 2];
+        c.encode_utf16(&mut buf).to_vec()
+    }) {
+        out.extend_from_slice(&unit.to_le_bytes());
+    }
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+unsafe fn alloc_global_bytes(bytes: &[u8]) -> Result<HGLOBAL> {
+    let h_mem = GlobalAlloc(GMEM_MOVEABLE, bytes.len())
+        .map_err(|e| anyhow!("GlobalAlloc failed: {e}"))?;
+    let locked = GlobalLock(h_mem);
+    if locked.is_null() {
+        let _ = GlobalFree(HGLOBAL(h_mem.0));
+        return Err(anyhow!("GlobalLock returned null"));
+    }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), locked as *mut u8, bytes.len());
+    let _ = GlobalUnlock(h_mem);
+    Ok(h_mem)
+}
+
+unsafe fn open_clipboard_with_retry() -> Result<ClipboardGuard> {
+    for attempt in 0..CLIPBOARD_OPEN_ATTEMPTS {
+        if OpenClipboard(None).is_ok() {
+            return Ok(ClipboardGuard);
+        }
+        if attempt + 1 < CLIPBOARD_OPEN_ATTEMPTS {
+            std::thread::sleep(CLIPBOARD_RETRY_DELAY);
+        }
+    }
+    Err(anyhow!("OpenClipboard failed after retries"))
+}
+
 pub fn write_dib_to_clipboard(dib_bytes: &[u8]) -> Result<()> {
     unsafe {
-        let h_mem = GlobalAlloc(GMEM_MOVEABLE, dib_bytes.len())
-            .map_err(|e| anyhow!("GlobalAlloc failed: {e}"))?;
-        let mut owned_by_os = false;
-
-        let copy_res = (|| -> Result<()> {
-            let locked = GlobalLock(h_mem);
-            if locked.is_null() {
-                return Err(anyhow!("GlobalLock returned null"));
+        let h_mem = alloc_global_bytes(dib_bytes)?;
+        let _guard = match open_clipboard_with_retry() {
+            Ok(g) => g,
+            Err(e) => {
+                let _ = GlobalFree(h_mem);
+                return Err(e);
             }
-            std::ptr::copy_nonoverlapping(dib_bytes.as_ptr(), locked as *mut u8, dib_bytes.len());
-            let _ = GlobalUnlock(h_mem);
-            Ok(())
-        })();
-
-        if let Err(err) = copy_res {
-            let _ = GlobalFree(HGLOBAL(h_mem.0));
-            return Err(err);
-        }
-
-        let mut opened = false;
-        for attempt in 0..CLIPBOARD_OPEN_ATTEMPTS {
-            if OpenClipboard(None).is_ok() {
-                opened = true;
-                break;
-            }
-            if attempt + 1 < CLIPBOARD_OPEN_ATTEMPTS {
-                std::thread::sleep(CLIPBOARD_RETRY_DELAY);
-            }
-        }
-        if !opened {
-            let _ = GlobalFree(HGLOBAL(h_mem.0));
-            return Err(anyhow!("OpenClipboard failed after retries"));
-        }
-
-        let _guard = ClipboardGuard;
-
+        };
         if let Err(e) = EmptyClipboard() {
-            if !owned_by_os {
-                let _ = GlobalFree(HGLOBAL(h_mem.0));
-            }
+            let _ = GlobalFree(h_mem);
             return Err(anyhow!("EmptyClipboard failed: {e}"));
         }
-
         match SetClipboardData(CF_DIB.0 as u32, HANDLE(h_mem.0)) {
-            Ok(_) => {
-                // Windows now owns h_mem; do not free it.
-                owned_by_os = true;
-                let _ = owned_by_os;
-                Ok(())
-            }
+            Ok(_) => Ok(()),
             Err(e) => {
-                let _ = GlobalFree(HGLOBAL(h_mem.0));
+                let _ = GlobalFree(h_mem);
                 Err(anyhow!("SetClipboardData(CF_DIB) failed: {e}"))
             }
         }
     }
+}
+
+pub fn write_text_to_clipboard(text: &str) -> Result<()> {
+    let utf16_bytes = encode_utf16_nul(text);
+    unsafe {
+        let h_mem = alloc_global_bytes(&utf16_bytes)?;
+        let _guard = match open_clipboard_with_retry() {
+            Ok(g) => g,
+            Err(e) => {
+                let _ = GlobalFree(h_mem);
+                return Err(e);
+            }
+        };
+        if let Err(e) = EmptyClipboard() {
+            let _ = GlobalFree(h_mem);
+            return Err(anyhow!("EmptyClipboard failed: {e}"));
+        }
+        match SetClipboardData(CF_UNICODETEXT.0 as u32, HANDLE(h_mem.0)) {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                let _ = GlobalFree(h_mem);
+                Err(anyhow!("SetClipboardData(CF_UNICODETEXT) failed: {e}"))
+            }
+        }
+    }
+}
+
+/// Atomically writes both `CF_DIB` and `CF_UNICODETEXT` in one clipboard transaction.
+/// Pre-allocates both buffers before opening the clipboard and tracks OS ownership independently.
+pub fn write_dib_and_text_to_clipboard(dib_bytes: &[u8], text: &str) -> Result<()> {
+    let utf16_bytes = encode_utf16_nul(text);
+    unsafe {
+        let h_dib = alloc_global_bytes(dib_bytes)?;
+        let h_text = match alloc_global_bytes(&utf16_bytes) {
+            Ok(h) => h,
+            Err(e) => {
+                let _ = GlobalFree(h_dib);
+                return Err(e);
+            }
+        };
+
+        let _guard = match open_clipboard_with_retry() {
+            Ok(g) => g,
+            Err(e) => {
+                let _ = GlobalFree(h_dib);
+                let _ = GlobalFree(h_text);
+                return Err(e);
+            }
+        };
+
+        if let Err(e) = EmptyClipboard() {
+            let _ = GlobalFree(h_dib);
+            let _ = GlobalFree(h_text);
+            return Err(anyhow!("EmptyClipboard failed: {e}"));
+        }
+
+        let dib_owned = SetClipboardData(CF_DIB.0 as u32, HANDLE(h_dib.0)).is_ok();
+        if !dib_owned {
+            let _ = GlobalFree(h_dib);
+            let _ = GlobalFree(h_text);
+            return Err(anyhow!("SetClipboardData(CF_DIB) failed"));
+        }
+
+        let text_owned = SetClipboardData(CF_UNICODETEXT.0 as u32, HANDLE(h_text.0)).is_ok();
+        if !text_owned {
+            let _ = GlobalFree(h_text);
+            return Err(anyhow!("SetClipboardData(CF_UNICODETEXT) failed"));
+        }
+        Ok(())
+    }
+}
+
+/// Delivers both image and transcribed text:
+/// - Copy Only: atomic dual-format (`CF_DIB` + `CF_UNICODETEXT`) clipboard transaction.
+/// - Copy & Auto-Paste: pastes image first (`CF_DIB` + `Ctrl+V`), waits 350ms for Chromium/Electron
+///   attachment, then pastes text (`CF_UNICODETEXT` + `Ctrl+V`). Falls back cleanly on UIPI block.
+pub fn deliver_image_and_text(
+    dib_bytes: &[u8],
+    text: &str,
+    auto_paste: bool,
+) -> Result<(bool, Option<&'static str>)> {
+    if !auto_paste {
+        write_dib_and_text_to_clipboard(dib_bytes, text)?;
+        return Ok((false, None));
+    }
+
+    write_dib_to_clipboard(dib_bytes)?;
+    if let Err(err) = inject_ctrl_v_with_delay(DUAL_PASTE_SETTLE_DELAY) {
+        tracing::warn!(error = %err, "Pass-1 image Ctrl+V failed; falling back to dual clipboard copy");
+        let _ = write_dib_and_text_to_clipboard(dib_bytes, text);
+        return Ok((false, Some("Auto-paste blocked — image & text copied")));
+    }
+
+    std::thread::sleep(INTER_PASTE_DELAY);
+    write_text_to_clipboard(text)?;
+    if let Err(err) = inject_ctrl_v_with_delay(DUAL_PASTE_SETTLE_DELAY) {
+        tracing::warn!(error = %err, "Pass-2 text Ctrl+V failed; leaving text on clipboard");
+        return Ok((true, Some("Image pasted — press Ctrl+V for text")));
+    }
+
+    Ok((true, None))
 }
 
 fn keyboard_input(vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {
@@ -368,7 +472,11 @@ fn keyboard_input(vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {
 /// Waits for browser/Electron clipboard consumers to settle, releases stuck modifiers,
 /// and dispatches an atomic 4-event Ctrl+V sequence via Win32 SendInput.
 pub fn inject_ctrl_v() -> Result<()> {
-    std::thread::sleep(PASTE_SETTLE_DELAY);
+    inject_ctrl_v_with_delay(PASTE_SETTLE_DELAY)
+}
+
+pub fn inject_ctrl_v_with_delay(settle_delay: Duration) -> Result<()> {
+    std::thread::sleep(settle_delay);
 
     let mut events: Vec<INPUT> = Vec::with_capacity(8);
     unsafe {
@@ -477,5 +585,18 @@ mod tests {
         assert_eq!(p2.extension().and_then(|e| e.to_str()), Some("jpg"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encodes_utf16_nul_strips_embedded_nul_and_preserves_emoji() {
+        let bytes = encode_utf16_nul("Hi\0😀");
+        let units: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        // 'H', 'i', surrogate pair for U+1F600, terminating 0
+        assert_eq!(units, vec![0x0048, 0x0069, 0xD83D, 0xDE00, 0x0000]);
+
+        assert_eq!(encode_utf16_nul(""), vec![0u8, 0u8]);
     }
 }
