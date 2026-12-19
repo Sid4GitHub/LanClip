@@ -124,6 +124,10 @@ class LanClipClient {
         )
     }
 
+    fun resetConnectionPool() {
+        baseClient.connectionPool.evictAll()
+    }
+
     fun shutdown() {
         synchronized(clientLock) {
             lastNetworkHandle = -1L

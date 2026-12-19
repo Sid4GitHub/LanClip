@@ -80,6 +80,7 @@ data class LanClipUiState(
     val hardwareCapturesPending: Int = 0,
     val queuedUploadCount: Int = 0,
     val isRefreshing: Boolean = false,
+    val isOpeningCamera: Boolean = false,
     val isProcessingSharedImage: Boolean = false,
     val flashEnabled: Boolean = false,
     val cropAfterCameraCapture: Boolean = false,
@@ -128,6 +129,26 @@ internal object LanClipStateTransitions {
         cropSourceForReturn: CropSource?,
         sendResult: ImageSendResult,
     ): Boolean = cropSourceForReturn != null || sendResult is ImageSendResult.SessionExpired
+
+    fun applyConnectionStatus(
+        state: LanClipUiState,
+        newStatus: ConnectionStatus,
+        disconnectFeedback: String? = null,
+    ): LanClipUiState {
+        val shouldCloseCapture = state.cameraMode == CameraMode.CAPTURE &&
+            newStatus !is ConnectionStatus.Connected
+        return state.copy(
+            status = newStatus,
+            cameraMode = if (shouldCloseCapture) CameraMode.OFF else state.cameraMode,
+            flashEnabled = !shouldCloseCapture && state.flashEnabled,
+            isShutterCooldown = !shouldCloseCapture && state.isShutterCooldown,
+            feedbackMessage = if (shouldCloseCapture && disconnectFeedback != null) {
+                disconnectFeedback
+            } else {
+                state.feedbackMessage
+            },
+        )
+    }
 
     fun applySendResult(
         state: LanClipUiState,
@@ -182,13 +203,24 @@ internal object LanClipStateTransitions {
                 flashEnabled = returnFlashEnabled,
                 feedbackMessage = "Host rejected: ${sendResult.message}",
             )
-            ImageSendResult.Unreachable -> state.copy(
-                status = ConnectionStatus.Unreachable(host, "Unreachable"),
-                pendingCrop = nextPendingCrop,
-                cameraMode = returnCameraMode ?: state.cameraMode,
-                flashEnabled = returnFlashEnabled,
-                feedbackMessage = "PC unreachable — check Wi-Fi or re-scan",
-            )
+            ImageSendResult.Unreachable -> {
+                val shouldCloseCapture = state.cameraMode == CameraMode.CAPTURE
+                val nextCameraMode = when {
+                    returnCameraMode != null -> returnCameraMode
+                    shouldCloseCapture -> CameraMode.OFF
+                    else -> state.cameraMode
+                }
+                val nextFlashEnabled = if (nextCameraMode == CameraMode.OFF) false else returnFlashEnabled
+                val nextCooldown = if (nextCameraMode == CameraMode.OFF) false else state.isShutterCooldown
+                state.copy(
+                    status = ConnectionStatus.Unreachable(host, "Unreachable"),
+                    pendingCrop = nextPendingCrop,
+                    cameraMode = nextCameraMode,
+                    flashEnabled = nextFlashEnabled,
+                    isShutterCooldown = nextCooldown,
+                    feedbackMessage = "PC unreachable — check Wi-Fi or re-scan",
+                )
+            }
         }
     }
 }
@@ -198,6 +230,7 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
         const val CAMERA_IDLE_TIMEOUT_MS = 60_000L
         private const val FEEDBACK_DURATION_MS = 2800L
         private const val WIFI_COLD_START_WAIT_MS = 3_000L
+        private const val TRANSIENT_RETRY_DELAY_MS = 300L
     }
 
     private val sessionStore = SessionStore(application)
@@ -228,10 +261,14 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
     private var feedbackJob: Job? = null
     private var cooldownJob: Job? = null
     private var refreshJob: Job? = null
+    private var openCameraJob: Job? = null
     private var shareJob: Job? = null
     private var captureJob: Job? = null
     private var queueWorkerJob: Job? = null
     private var pairingJob: Job? = null
+    private var refreshGeneration: Long = 0L
+    private var openCameraGeneration: Long = 0L
+    private var activeRefreshNetworkHandle: Long? = null
     private var nextCropId: Long = 1L
     private var lastCropTriggerElapsedMs: Long = 0L
     private var hasCropTrigger: Boolean = false
@@ -249,8 +286,18 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
             }
         }
         viewModelScope.launch {
-            wifiMonitor.wifiNetwork.collect {
-                refreshConnectionStatus()
+            var isFirstEmission = true
+            wifiMonitor.wifiNetwork.collect { network ->
+                val isInitial = isFirstEmission
+                isFirstEmission = false
+                if (!isInitial && refreshJob?.isActive == true && activeRefreshNetworkHandle == network?.networkHandle) {
+                    return@collect
+                }
+                refreshConnectionStatus(
+                    force = !isInitial,
+                    markCheckingIfPaired = isInitial || network != null,
+                    retryOnTransientFailure = isInitial,
+                )
             }
         }
     }
@@ -260,6 +307,7 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
         feedbackJob?.cancel()
         cooldownJob?.cancel()
         refreshJob?.cancel()
+        openCameraJob?.cancel()
         shareJob?.cancel()
         captureJob?.cancel()
         cancelHardwareCaptureJobs()
@@ -271,6 +319,7 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
             it.copy(
                 pendingCrop = null,
                 isCapturing = false,
+                isOpeningCamera = false,
                 isShutterCooldown = false,
                 hardwareCapturesPending = 0,
                 queuedUploadCount = 0,
@@ -281,11 +330,41 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
         cameraCaptureExecutor.shutdown()
     }
 
-    fun onResume() {
-        refreshConnectionStatus()
+    fun onAppOpenedOrUnlocked(forceReconnect: Boolean) {
+        client.resetConnectionPool()
+        wifiMonitor.syncCurrentNetwork()
+        refreshConnectionStatus(
+            force = forceReconnect,
+            markCheckingIfPaired = forceReconnect || _uiState.value.status !is ConnectionStatus.Connected,
+            retryOnTransientFailure = true,
+        )
+    }
+
+    fun onDeviceLocked() {
+        openCameraJob?.cancel()
+        openCameraJob = null
+        openCameraGeneration++
+        _uiState.update { it.copy(isOpeningCamera = false) }
+        if (_uiState.value.cameraMode == CameraMode.CAPTURE && _uiState.value.pendingCrop == null) {
+            closeCamera()
+        }
+        // Clear stale Connected status while locked so unlock must re-verify PC reachability.
+        if (_uiState.value.status is ConnectionStatus.Connected) {
+            _uiState.update { state ->
+                if (state.status is ConnectionStatus.Connected && state.cameraMode != CameraMode.CAPTURE) {
+                    state.copy(status = ConnectionStatus.Checking)
+                } else {
+                    state
+                }
+            }
+        }
     }
 
     fun onStop() {
+        openCameraJob?.cancel()
+        openCameraJob = null
+        openCameraGeneration++
+        _uiState.update { it.copy(isOpeningCamera = false) }
         if (_uiState.value.cameraMode != CameraMode.OFF && _uiState.value.pendingCrop == null) {
             closeCamera()
         }
@@ -306,46 +385,113 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun refreshConnectionStatus() {
-        if (refreshJob?.isActive == true) return
+        refreshConnectionStatus(
+            force = false,
+            markCheckingIfPaired = false,
+            retryOnTransientFailure = false,
+        )
+    }
+
+    fun refreshConnectionStatus(
+        force: Boolean,
+        markCheckingIfPaired: Boolean,
+        retryOnTransientFailure: Boolean,
+    ) {
         val currentStatus = _uiState.value.status
         if (currentStatus is ConnectionStatus.Pairing) return
+        if (!force && refreshJob?.isActive == true) return
+        if (force) {
+            refreshJob?.cancel()
+        }
 
+        val generation = ++refreshGeneration
         refreshJob = viewModelScope.launch {
             _uiState.update { it.copy(isRefreshing = true) }
             try {
                 val session = sessionStore.getSession()
                 if (session == null) {
-                    _uiState.update { state ->
-                        val next = if (state.status is ConnectionStatus.SessionExpired) {
-                            state.status
-                        } else {
-                            ConnectionStatus.Unpaired
-                        }
-                        state.copy(status = next)
+                    activeRefreshNetworkHandle = null
+                    val fallbackStatus = if (_uiState.value.status is ConnectionStatus.SessionExpired) {
+                        _uiState.value.status
+                    } else {
+                        ConnectionStatus.Unpaired
                     }
+                    updateStatusAndCloseCaptureIfDisconnected(
+                        newStatus = fallbackStatus,
+                        disconnectFeedback = "Scan PC QR code to pair first",
+                    )
                     return@launch
                 }
-                val wifi = wifiMonitor.currentWifiNetwork()
-                if (wifi == null) {
-                    session.wipeInMemory()
-                    _uiState.update {
-                        it.copy(status = ConnectionStatus.Unreachable(session.host, "No active Wi-Fi"))
-                    }
-                    return@launch
-                }
+                val savedHost = session.host
                 session.wipeInMemory()
-                pingHostWithSession(wifi)
+
+                if (markCheckingIfPaired && _uiState.value.cameraMode != CameraMode.CAPTURE) {
+                    _uiState.update { state ->
+                        if (state.status is ConnectionStatus.Pairing) {
+                            state
+                        } else {
+                            state.copy(status = ConnectionStatus.Checking)
+                        }
+                    }
+                }
+
+                val wifi = wifiMonitor.syncCurrentNetwork()
+                activeRefreshNetworkHandle = wifi?.networkHandle
+                if (wifi == null) {
+                    updateStatusAndCloseCaptureIfDisconnected(
+                        newStatus = ConnectionStatus.Unreachable(savedHost, "No active Wi-Fi"),
+                        disconnectFeedback = "Wi-Fi disconnected — camera closed",
+                    )
+                    return@launch
+                }
+
+                if (force) {
+                    client.resetConnectionPool()
+                }
+                var outcome = pingHostWithSession(
+                    wifi = wifi,
+                    commitUnreachable = !retryOnTransientFailure,
+                )
+                if (retryOnTransientFailure && outcome is ConnectionStatus.Unreachable && outcome.reason == "Timeout") {
+                    delay(TRANSIENT_RETRY_DELAY_MS.milliseconds)
+                    client.resetConnectionPool()
+                    val retryWifi = wifiMonitor.syncCurrentNetwork()
+                    activeRefreshNetworkHandle = retryWifi?.networkHandle
+                    outcome = if (retryWifi == null) {
+                        val noWifi = ConnectionStatus.Unreachable(savedHost, "No active Wi-Fi")
+                        _uiState.update { it.copy(status = noWifi) }
+                        noWifi
+                    } else {
+                        pingHostWithSession(wifi = retryWifi, commitUnreachable = true)
+                    }
+                }
+
+                if (outcome !is ConnectionStatus.Connected && _uiState.value.cameraMode == CameraMode.CAPTURE) {
+                    updateStatusAndCloseCaptureIfDisconnected(
+                        newStatus = outcome,
+                        disconnectFeedback = disconnectFeedbackMessage(outcome),
+                    )
+                }
             } finally {
-                _uiState.update { it.copy(isRefreshing = false) }
+                if (refreshGeneration == generation) {
+                    activeRefreshNetworkHandle = null
+                    _uiState.update { it.copy(isRefreshing = false) }
+                }
             }
         }
     }
 
-    private suspend fun pingHostWithSession(wifi: Network): ConnectionStatus {
+    private suspend fun pingHostWithSession(
+        wifi: Network,
+        commitUnreachable: Boolean = true,
+    ): ConnectionStatus {
         return wireSeqMutex.withLock {
             val alloc = sessionStore.allocateNextSeqNum()
             if (alloc == null) {
-                _uiState.update { it.copy(status = ConnectionStatus.Unpaired) }
+                updateStatusAndCloseCaptureIfDisconnected(
+                    newStatus = ConnectionStatus.Unpaired,
+                    disconnectFeedback = "Scan PC QR code to pair first",
+                )
                 return@withLock ConnectionStatus.Unpaired
             }
 
@@ -363,9 +509,11 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
                     is PingResult.Forbidden -> ConnectionStatus.Unreachable(activeSession.host, res.reason)
                     PingResult.Unreachable -> ConnectionStatus.Unreachable(activeSession.host, "Timeout")
                 }
-                _uiState.update { state ->
-                    val nextMaxKb = if (res is PingResult.Connected) res.maxImageKb else state.maxImageKb
-                    state.copy(status = computedStatus, maxImageKb = nextMaxKb)
+                if (commitUnreachable || res !is PingResult.Unreachable) {
+                    _uiState.update { state ->
+                        val nextMaxKb = if (res is PingResult.Connected) res.maxImageKb else state.maxImageKb
+                        state.copy(status = computedStatus, maxImageKb = nextMaxKb)
+                    }
                 }
             } finally {
                 activeSession.wipeInMemory()
@@ -377,42 +525,137 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun openCamera() {
-        val prev = _uiState.value
-        val next = LanClipStateTransitions.openCamera(prev)
-        val remainingCooldown = captureQueue.remainingCooldownMs(SystemClock.elapsedRealtime())
-        _uiState.value = next.copy(
-            isShutterCooldown = next.cameraMode == CameraMode.CAPTURE && remainingCooldown > 0L,
-        )
-        if (next.cameraMode == CameraMode.CAPTURE) {
-            if (remainingCooldown > 0L) {
-                startCooldownTimer(remainingCooldown)
-            }
-            refreshConnectionStatus()
-            restartIdleCloseTimer()
-        } else if (next.feedbackMessage != null) {
+    private fun updateStatusAndCloseCaptureIfDisconnected(
+        newStatus: ConnectionStatus,
+        disconnectFeedback: String,
+    ) {
+        var closedCapture = false
+        _uiState.update { state ->
+            val next = LanClipStateTransitions.applyConnectionStatus(
+                state = state,
+                newStatus = newStatus,
+                disconnectFeedback = disconnectFeedback,
+            )
+            closedCapture = state.cameraMode == CameraMode.CAPTURE && next.cameraMode == CameraMode.OFF
+            next
+        }
+        if (closedCapture) {
+            idleCloseJob?.cancel()
+            idleCloseJob = null
+            cooldownJob?.cancel()
+            cooldownJob = null
+            cancelHardwareCaptureJobs()
             scheduleFeedbackClear()
         }
     }
 
+    private fun disconnectFeedbackMessage(status: ConnectionStatus): String =
+        when (status) {
+            is ConnectionStatus.SessionExpired,
+            ConnectionStatus.Unpaired -> "Session expired — scan QR to re-pair"
+            is ConnectionStatus.Unreachable -> when (status.reason) {
+                "No active Wi-Fi" -> "Wi-Fi disconnected — check Wi-Fi connection"
+                "DISABLED" -> "Host disabled on PC"
+                else -> "PC disconnected — check Wi-Fi or scan QR"
+            }
+            else -> "Pair and connect to your PC before opening the camera"
+        }
+
+    fun openCamera() {
+        val prev = _uiState.value
+        if (prev.status !is ConnectionStatus.Connected) {
+            val blocked = LanClipStateTransitions.openCamera(prev)
+            _uiState.value = blocked
+            if (blocked.feedbackMessage != null) {
+                scheduleFeedbackClear()
+            }
+            return
+        }
+        if (openCameraJob?.isActive == true) return
+
+        val generation = ++openCameraGeneration
+        openCameraJob = viewModelScope.launch {
+            _uiState.update { it.copy(isOpeningCamera = true) }
+            try {
+                if (refreshJob?.isActive != true) {
+                    client.resetConnectionPool()
+                    refreshConnectionStatus(
+                        force = false,
+                        markCheckingIfPaired = false,
+                        retryOnTransientFailure = false,
+                    )
+                }
+                refreshJob?.join()
+
+                val latest = _uiState.value
+                if (latest.status !is ConnectionStatus.Connected) {
+                    val message = disconnectFeedbackMessage(latest.status)
+                    _uiState.update { state ->
+                        state.copy(
+                            cameraMode = if (state.cameraMode == CameraMode.QR_SCAN) {
+                                CameraMode.QR_SCAN
+                            } else {
+                                CameraMode.OFF
+                            },
+                            flashEnabled = false,
+                            isShutterCooldown = false,
+                            feedbackMessage = message,
+                        )
+                    }
+                    scheduleFeedbackClear()
+                    return@launch
+                }
+
+                val next = LanClipStateTransitions.openCamera(latest)
+                val remainingCooldown = captureQueue.remainingCooldownMs(SystemClock.elapsedRealtime())
+                _uiState.value = next.copy(
+                    isShutterCooldown = next.cameraMode == CameraMode.CAPTURE && remainingCooldown > 0L,
+                )
+                if (next.cameraMode == CameraMode.CAPTURE) {
+                    if (remainingCooldown > 0L) {
+                        startCooldownTimer(remainingCooldown)
+                    }
+                    restartIdleCloseTimer()
+                }
+            } finally {
+                if (openCameraGeneration == generation) {
+                    _uiState.update { it.copy(isOpeningCamera = false) }
+                }
+            }
+        }
+    }
+
     fun openQrScanner() {
+        openCameraJob?.cancel()
+        openCameraJob = null
+        openCameraGeneration++
         cancelHardwareCaptureJobs()
         cooldownJob?.cancel()
         cooldownJob = null
         _uiState.update {
-            LanClipStateTransitions.openQrScanner(it).copy(isShutterCooldown = false)
+            LanClipStateTransitions.openQrScanner(it).copy(
+                isShutterCooldown = false,
+                isOpeningCamera = false,
+            )
         }
         restartIdleCloseTimer()
     }
 
     fun closeCamera(reasonFeedback: String? = null) {
+        openCameraJob?.cancel()
+        openCameraJob = null
+        openCameraGeneration++
         idleCloseJob?.cancel()
         idleCloseJob = null
         cooldownJob?.cancel()
         cooldownJob = null
         // Stop incomplete sensor captures, but preserve already-captured queue items in background.
         cancelHardwareCaptureJobs()
-        _uiState.update { LanClipStateTransitions.closeCamera(it, reasonFeedback) }
+        _uiState.update {
+            LanClipStateTransitions.closeCamera(it, reasonFeedback).copy(
+                isOpeningCamera = false,
+            )
+        }
         if (reasonFeedback != null) {
             scheduleFeedbackClear()
         }
@@ -431,12 +674,16 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun onQrDecoded(qrData: PairingQrData) {
+        openCameraJob?.cancel()
+        openCameraJob = null
+        openCameraGeneration++
         idleCloseJob?.cancel()
         idleCloseJob = null
         cooldownJob?.cancel()
         cooldownJob = null
         cancelHardwareCaptureJobs()
         pairingJob?.cancel()
+        _uiState.update { it.copy(isOpeningCamera = false) }
 
         pairingJob = viewModelScope.launch {
             val wifi = wifiMonitor.currentWifiNetwork()
@@ -526,9 +773,18 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
 
         captureJob?.cancel()
         captureJob = viewModelScope.launch {
-            val wifi = wifiMonitor.currentWifiNetwork()
+            val wifi = wifiMonitor.syncCurrentNetwork()
             if (wifi == null) {
-                showFeedback("Check Wi-Fi connection")
+                val hostLabel = sessionStore.getSession()?.also { it.wipeInMemory() }?.host
+                    ?: (_uiState.value.status as? ConnectionStatus.Connected)?.host
+                    ?: "PC"
+                closeCamera("Wi-Fi disconnected — camera closed")
+                _uiState.update { state ->
+                    LanClipStateTransitions.applyConnectionStatus(
+                        state,
+                        ConnectionStatus.Unreachable(hostLabel, "No active Wi-Fi"),
+                    )
+                }
                 return@launch
             }
 
@@ -580,9 +836,16 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun enqueueNonCropCapture(provider: ImagePayloadProvider) {
-        val wifiAtTap = wifiMonitor.currentWifiNetwork()
+        val wifiAtTap = wifiMonitor.syncCurrentNetwork()
         if (wifiAtTap == null) {
-            showFeedback("Check Wi-Fi connection")
+            val hostLabel = (_uiState.value.status as? ConnectionStatus.Connected)?.host ?: "PC"
+            closeCamera("Wi-Fi disconnected — camera closed")
+            _uiState.update { state ->
+                LanClipStateTransitions.applyConnectionStatus(
+                    state,
+                    ConnectionStatus.Unreachable(hostLabel, "No active Wi-Fi"),
+                )
+            }
             return
         }
 
@@ -680,19 +943,24 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
                             nextFrame.wipe()
                         }
 
-                        val wifi = wifiMonitor.currentWifiNetwork()
+                        val wifi = wifiMonitor.syncCurrentNetwork()
                         if (wifi == null) {
                             payload.wipe()
                             stopQueueAfterError = true
                             val discarded = drainAndAbortBatch()
+                            idleCloseJob?.cancel()
+                            idleCloseJob = null
                             _uiState.update { state ->
                                 val hostLabel = (state.status as? ConnectionStatus.Connected)?.host
                                     ?: (state.status as? ConnectionStatus.Unreachable)?.host
                                     ?: "PC"
                                 val suffix = if (discarded > 0) " ($discarded queued discarded)" else ""
-                                state.copy(
-                                    status = ConnectionStatus.Unreachable(hostLabel, "No active Wi-Fi"),
-                                    feedbackMessage = "Check Wi-Fi connection$suffix",
+                                LanClipStateTransitions.applyConnectionStatus(
+                                    state = state,
+                                    newStatus = ConnectionStatus.Unreachable(hostLabel, "No active Wi-Fi"),
+                                    disconnectFeedback = "Wi-Fi disconnected — camera closed$suffix",
+                                ).copy(
+                                    feedbackMessage = "Wi-Fi disconnected — camera closed$suffix",
                                 )
                             }
                             scheduleFeedbackClear(durationMs = 4000L)
@@ -708,6 +976,10 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
                         if (outcome !is ImageSendResult.Success) {
                             stopQueueAfterError = true
                             val discarded = drainAndAbortBatch()
+                            if (_uiState.value.cameraMode == CameraMode.OFF) {
+                                idleCloseJob?.cancel()
+                                idleCloseJob = null
+                            }
                             if (discarded > 0) {
                                 val baseMsg = _uiState.value.feedbackMessage ?: "Transfer failed"
                                 showFeedback("$baseMsg ($discarded queued discarded)")
@@ -850,6 +1122,9 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
         }
         val st = _uiState.value
         if (st.cameraMode != CameraMode.OFF) {
+            if (st.cameraMode == CameraMode.CAPTURE) {
+                refreshConnectionStatus(force = true, markCheckingIfPaired = false, retryOnTransientFailure = false)
+            }
             restartIdleCloseTimer()
         }
     }
@@ -1017,6 +1292,9 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun unpairDevice() {
+        openCameraJob?.cancel()
+        openCameraJob = null
+        openCameraGeneration++
         idleCloseJob?.cancel()
         idleCloseJob = null
         cooldownJob?.cancel()
@@ -1042,6 +1320,7 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
                     flashEnabled = false,
                     pendingCrop = null,
                     isCapturing = false,
+                    isOpeningCamera = false,
                     isShutterCooldown = false,
                     hardwareCapturesPending = 0,
                     queuedUploadCount = 0,

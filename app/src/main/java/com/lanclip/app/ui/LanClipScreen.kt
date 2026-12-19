@@ -161,6 +161,8 @@ fun LanClipScreen(
     }
 
     val pendingCrop = uiState.pendingCrop
+    val isCaptureBlockedByDisconnect =
+        uiState.cameraMode == CameraMode.CAPTURE && uiState.status !is ConnectionStatus.Connected
     if (pendingCrop != null) {
         CropImageScreen(
             pendingCrop = pendingCrop,
@@ -169,7 +171,7 @@ fun LanClipScreen(
             onConfirmCrop = onConfirmCrop,
             onCancelCrop = onCancelCrop,
         )
-    } else if (uiState.cameraMode == CameraMode.OFF || !hasCameraPermission) {
+    } else if (uiState.cameraMode == CameraMode.OFF || isCaptureBlockedByDisconnect || !hasCameraPermission) {
         StandbyHomeContent(
             uiState = uiState,
             hasCameraPermission = hasCameraPermission,
@@ -502,26 +504,43 @@ private fun StandbyHomeContent(
                 ) {
                     Button(
                         onClick = onOpenCamera,
+                        enabled = !uiState.isOpeningCamera,
                         shape = RoundedCornerShape(28.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = Color(0xFF14B8A6),
                             contentColor = Color(0xFF042F2E),
+                            disabledContainerColor = Color(0xFF0D9488),
+                            disabledContentColor = Color(0xFF042F2E),
                         ),
                         modifier = Modifier
                             .weight(1f)
                             .height(58.dp),
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.PhotoCamera,
-                            contentDescription = null,
-                            modifier = Modifier.size(22.dp),
-                        )
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Text(
-                            text = "Open Camera",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold,
-                        )
+                        if (uiState.isOpeningCamera) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(20.dp),
+                                strokeWidth = 2.5.dp,
+                                color = Color(0xFF042F2E),
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Text(
+                                text = "Checking PC...",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.PhotoCamera,
+                                contentDescription = null,
+                                modifier = Modifier.size(22.dp),
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Text(
+                                text = "Open Camera",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
                     }
 
                     FilledTonalButton(
@@ -682,8 +701,16 @@ private fun ActiveCameraContent(
         }
     }
 
-    LaunchedEffect(uiState.cameraMode, lifecycleOwner) {
-        val targetMode = uiState.cameraMode
+    val activeCameraMode = if (
+        uiState.cameraMode == CameraMode.CAPTURE &&
+        uiState.status !is ConnectionStatus.Connected
+    ) {
+        CameraMode.OFF
+    } else {
+        uiState.cameraMode
+    }
+
+    LaunchedEffect(activeCameraMode, lifecycleOwner) {
         var provider: ProcessCameraProvider? = null
         try {
             provider = ProcessCameraProvider.awaitInstance(context)
@@ -698,7 +725,7 @@ private fun ActiveCameraContent(
             imageCapture = null
             payloadProvider = null
 
-            if (targetMode == CameraMode.QR_SCAN) {
+            if (activeCameraMode == CameraMode.QR_SCAN) {
                 qrAnalyzer.reset()
                 // Dense Version 31-32 pairing QR (~145x145 modules) requires >=1080p frames;
                 // CameraX ImageAnalysis otherwise defaults to 640x480.
@@ -736,7 +763,7 @@ private fun ActiveCameraContent(
                     .setAutoCancelDuration(3, TimeUnit.SECONDS)
                     .build()
                 boundCamera.cameraControl.startFocusAndMetering(afAction)
-            } else if (targetMode == CameraMode.CAPTURE) {
+            } else if (activeCameraMode == CameraMode.CAPTURE) {
                 val captureResolutionSelector = ResolutionSelector.Builder()
                     .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
                     .build()

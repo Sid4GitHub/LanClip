@@ -170,4 +170,125 @@ class LanClipStateTest {
         assertFalse(isThreeByFourViewport(1080, 2100))
         assertFalse(isThreeByFourViewport(1440, 1080))
     }
+
+    @Test
+    fun openCameraBlockedForAllDisconnectedStates() {
+        val disconnectedStates = listOf(
+            ConnectionStatus.Checking,
+            ConnectionStatus.Unpaired,
+            ConnectionStatus.Pairing("HOST"),
+            ConnectionStatus.SessionExpired("HOST"),
+            ConnectionStatus.Unreachable("HOST", "Timeout"),
+        )
+        for (status in disconnectedStates) {
+            val result = LanClipStateTransitions.openCamera(LanClipUiState(status = status))
+            assertEquals(CameraMode.OFF, result.cameraMode)
+            assertNotNull(result.feedbackMessage)
+        }
+    }
+
+    @Test
+    fun openQrScannerAllowedWhenDisconnected() {
+        val disconnectedStates = listOf(
+            ConnectionStatus.Checking,
+            ConnectionStatus.Unpaired,
+            ConnectionStatus.SessionExpired("HOST"),
+            ConnectionStatus.Unreachable("HOST", "No active Wi-Fi"),
+        )
+        for (status in disconnectedStates) {
+            val result = LanClipStateTransitions.openQrScanner(
+                LanClipUiState(status = status, flashEnabled = true),
+            )
+            assertEquals(CameraMode.QR_SCAN, result.cameraMode)
+            assertFalse(result.flashEnabled)
+        }
+    }
+
+    @Test
+    fun applyConnectionStatusClosesCaptureButPreservesQrScanner() {
+        val disconnectedTargets = listOf(
+            ConnectionStatus.Checking,
+            ConnectionStatus.Unpaired,
+            ConnectionStatus.SessionExpired("HOST"),
+            ConnectionStatus.Unreachable("HOST", "Timeout"),
+        )
+
+        for (target in disconnectedTargets) {
+            val captureActive = LanClipUiState(
+                status = ConnectionStatus.Connected("HOST", "copy_only"),
+                cameraMode = CameraMode.CAPTURE,
+                flashEnabled = true,
+                isShutterCooldown = true,
+            )
+            val closedCapture = LanClipStateTransitions.applyConnectionStatus(
+                state = captureActive,
+                newStatus = target,
+                disconnectFeedback = "PC disconnected — camera closed",
+            )
+            assertEquals(target, closedCapture.status)
+            assertEquals(CameraMode.OFF, closedCapture.cameraMode)
+            assertFalse(closedCapture.flashEnabled)
+            assertFalse(closedCapture.isShutterCooldown)
+            assertEquals("PC disconnected — camera closed", closedCapture.feedbackMessage)
+
+            val qrActive = LanClipUiState(
+                status = ConnectionStatus.Connected("HOST", "copy_only"),
+                cameraMode = CameraMode.QR_SCAN,
+            )
+            val preservedQr = LanClipStateTransitions.applyConnectionStatus(
+                state = qrActive,
+                newStatus = target,
+                disconnectFeedback = "PC disconnected — camera closed",
+            )
+            assertEquals(target, preservedQr.status)
+            assertEquals(CameraMode.QR_SCAN, preservedQr.cameraMode)
+        }
+
+        val stillConnected = LanClipStateTransitions.applyConnectionStatus(
+            state = LanClipUiState(
+                status = ConnectionStatus.Connected("HOST", "copy_only"),
+                cameraMode = CameraMode.CAPTURE,
+                flashEnabled = true,
+            ),
+            newStatus = ConnectionStatus.Connected("HOST", "auto_paste"),
+            disconnectFeedback = "Should not appear",
+        )
+        assertEquals(CameraMode.CAPTURE, stillConnected.cameraMode)
+        assertTrue(stillConnected.flashEnabled)
+        assertNull(stillConnected.feedbackMessage)
+    }
+
+    @Test
+    fun applySendResultUnreachableClosesCaptureCamera() {
+        val captureActive = LanClipUiState(
+            status = ConnectionStatus.Connected("HOST", "copy_only"),
+            cameraMode = CameraMode.CAPTURE,
+            flashEnabled = true,
+            isShutterCooldown = true,
+        )
+        val afterUnreachable = LanClipStateTransitions.applySendResult(
+            state = captureActive,
+            host = "HOST",
+            sendResult = ImageSendResult.Unreachable,
+            summaryNoun = "snap",
+            cropSourceForReturn = null,
+        )
+        assertEquals(ConnectionStatus.Unreachable("HOST", "Unreachable"), afterUnreachable.status)
+        assertEquals(CameraMode.OFF, afterUnreachable.cameraMode)
+        assertFalse(afterUnreachable.flashEnabled)
+        assertFalse(afterUnreachable.isShutterCooldown)
+
+        val qrActive = LanClipUiState(
+            status = ConnectionStatus.Connected("HOST", "copy_only"),
+            cameraMode = CameraMode.QR_SCAN,
+        )
+        val qrAfterUnreachable = LanClipStateTransitions.applySendResult(
+            state = qrActive,
+            host = "HOST",
+            sendResult = ImageSendResult.Unreachable,
+            summaryNoun = "snap",
+            cropSourceForReturn = null,
+        )
+        assertEquals(CameraMode.QR_SCAN, qrAfterUnreachable.cameraMode)
+    }
 }

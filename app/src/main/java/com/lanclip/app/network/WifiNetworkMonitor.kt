@@ -75,6 +75,12 @@ class WifiNetworkMonitor(context: Context) {
         return refreshed
     }
 
+    fun syncCurrentNetwork(): Network? {
+        val refreshed = findCurrentWifiNetwork()
+        _wifiNetwork.value = refreshed
+        return refreshed
+    }
+
     private fun isWifiNetwork(network: Network): Boolean {
         val caps = cm.getNetworkCapabilities(network) ?: return false
         return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
