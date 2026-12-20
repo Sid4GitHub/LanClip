@@ -28,6 +28,7 @@ const GROQ_HOST: &str = "api.groq.com";
 const GROQ_PORT: u16 = 443;
 const GROQ_TRANSCRIPTION_URL: &str = "https://api.groq.com/openai/v1/audio/transcriptions";
 const GROQ_MODEL: &str = "whisper-large-v3";
+const GROQ_LANGUAGE: &str = "en";
 const GROQ_KEY_ENV_NAME: &str = "GROQ_API_KEY_LANCLIP";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
@@ -353,6 +354,7 @@ impl GroqClient {
             let form = Form::new()
                 .part("file", part)
                 .text("model", GROQ_MODEL)
+                .text("language", GROQ_LANGUAGE)
                 .text("response_format", "json")
                 .text("temperature", "0");
 
@@ -507,5 +509,12 @@ mod tests {
             assert!(limiter.try_acquire());
         }
         assert!(!limiter.try_acquire());
+    }
+
+    #[test]
+    fn groq_language_is_pinned_to_valid_iso639_1_english() {
+        assert_eq!(GROQ_LANGUAGE, "en");
+        assert_eq!(GROQ_LANGUAGE.len(), 2);
+        assert!(GROQ_LANGUAGE.bytes().all(|b| b.is_ascii_lowercase()));
     }
 }
