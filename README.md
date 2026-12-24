@@ -4,23 +4,32 @@
 
 # LanClip
 
-LanClip is a local-first, post-quantum-encrypted LAN camera-to-clipboard bridge for Android and Windows. Snap a photo directly into volatile memory on your phone and copy or auto-paste it as a bitmap (`CF_DIB`) onto your Windows PC over private Wi-Fi—with zero cloud relays and zero photo files written to phone storage.
+LanClip is a local-first, post-quantum-encrypted LAN camera, crop/whitener, and voice-note bridge for Android and Windows. Capture photos (or share from your gallery) and record optional voice notes strictly in RAM on your phone, then copy or auto-paste them onto your Windows PC over private Wi-Fi—with zero cloud relays and zero photo files written to phone storage.
 
 ---
 
 ## Key Features
 
-- **Post-Quantum + Classical Pairing (`LCLP` v1)**: Pairs over a local QR scan using NIST FIPS 203 **ML-KEM-768** + **X25519** + **HKDF-SHA256**, verified with AES-256-GCM transcript proofs, and transports images inside AES-256-GCM frames with monotonic sequence replay protection (`SeqNum`).
+- **Post-Quantum + Classical Pairing (`LCLP v1`)**: Pairs via a local QR scan using NIST FIPS 203 **ML-KEM-768** + **X25519** + **HKDF-SHA256** with AES-256-GCM transcript proofs, monotonic sequence replay protection (`SeqNum`), and Windows L2 ARP MAC pinning.
 - **Strict LAN & Network Isolation**:
-  - **Android**: Refuses public, loopback, link-local, or IPv6 endpoints (`Rfc1918Validator`), binds HTTP requests strictly to `TRANSPORT_WIFI`, seals session keys via Android Keystore AES-256-GCM + DataStore, and avoids storage/location permissions.
-  - **Windows**: Binds `axum` only to the active private RFC 1918 adapter IP (default port `54821`), checks peer subnet masks and L2 ARP MAC addresses, blocks browser-originated headers (`Origin`, `Referer`, `Sec-Fetch-*`), enforces pre-auth rate limits, persists session keys via DPAPI (`CryptProtectData`), and resets to **Copy Only** on startup.
-- **Battery-Safe Camera & Pinch-to-Zoom UX**:
-  - Opens in **Standby Home** (`CameraMode.OFF`) and unmounts CameraX on **Back** / **Close**, after QR pairing, on background (`ON_STOP`), and after 60 seconds of inactivity.
-  - Supports two-finger pinch-to-zoom across hardware zoom bounds (`ZoomState`), isolated single-tap autofocus, a live zoom pill (`1.0x` tap-to-reset), and flash toggle.
-- **Windows Tray Host & Image Size Control**:
-  - Lightweight Win32 tray binary with **Show Pairing QR** (`120s` TTL), mode selection (**Copy Only (Default)**, **Copy & Auto-Paste**, **Disabled**), WinRT toast notifications, and a live **Image Size** flyout slider (`50 KB` – `2900 KB`, or `Original`) synced automatically to Android's adaptive compression pipeline.
+  - **Android**: Rejects public, loopback, link-local, or IPv6 endpoints (`Rfc1918Validator`), binds HTTP requests strictly to `TRANSPORT_WIFI`, seals session keys via Android Keystore AES-256-GCM + DataStore (`allowBackup="false"`), and requests no storage or location permissions.
+  - **Windows**: Binds `axum` only to the active private RFC 1918 adapter IP (default port `54821`), checks peer subnet masks and MAC addresses, blocks browser headers (`Origin`, `Referer`, `Sec-Fetch-*`), enforces pre-auth rate limits, persists session keys via DPAPI (`session.bin`), and resets to **Copy Only (Default)** on startup.
+- **Battery-Safe Camera, 5-Shot Queue & Configurable Modes**:
+  - Opens in **Standby Home** (`CameraMode.OFF`), reconnects automatically on app resume / screen unlock (`ACTION_USER_PRESENT`), and tears down CameraX on **Close** / **Back**, `ON_STOP`, device lock (`ACTION_SCREEN_OFF`), or 60 seconds of inactivity.
+  - Rapid non-crop snaps enter an in-memory **5-shot `CaptureQueue`** (`500ms` cooldown, 20%-step shutter gauge) as compressed JPEGs. Supports pinch-to-zoom, tap autofocus, zoom-reset badge, and flash toggle.
+  - **Settings** sheet toggles **Camera** (default ON) and **Audio** (default OFF) with an at-least-one-enabled guard, plus **Crop after camera capture** and **Crop shared image from gallery** (`ACTION_SEND`, `content://` only).
+- **Crop, Rotate & Brush / Whitener Editor**:
+  - Wide, unclipped crop handles (`42dp` corner / `32dp` edge hit zones, `12dp` Crop-mode inset clear of edge-back gestures) and `±90°` rotation.
+  - **Brush** starts disabled on every photo; when opened, it fits **only the cropped region** to the viewport (`1×–5×` pinch-zoom/pan, stray-dot cancellation on pinch) and restores the full image with the same crop box on exit.
+  - Includes **4 opaque presets** (**White** default + Uni-ball Air Micro **Black**, **Blue**, **Red**), a **Match Paper** pipette (`11×11` 85th-percentile luminance), a **`+` exact color picker** (`3×3` median, up to 2 deduplicated custom swatches), a logarithmic thickness slider with live double-ring preview, and a fixed-slot **50-step unified Undo** (strokes, crop drags, rotations, and accidental Reset). Your last-selected color persists across photos and restarts.
+  - Composites strokes non-destructively in a single crop-paint-rotate pass into opaque JPEG bytes with zero EXIF/metadata leakage.
+- **Optional Voice Notes & Hardened Groq Whisper**:
+  - Android records 16 kHz mono 16-bit PCM (`0.15s–120s`, chunked `16 KiB` RAM buffers, zeroed on stop/lock) for **Voice Note** (audio-only) or **Review & Voice** (image + audio bundle).
+  - Windows enforces a post-auth `AudioPolicyGate` (disabled by default) and is the only side that optionally calls Groq Whisper (`whisper-large-v3`, `language=en`) over TLS 1.2+ with public-only DNS filtering, silence trimming, and transcript sanitization.
+- **Windows Tray Host & Live Size Sync**:
+  - Lightweight Win32 tray binary with **Copy Only (Default)**, **Copy & Auto-Paste**, **Disabled**, **Image Size** flyout slider (`50 KB`–`2900 KB` or `Original`, synced live to Android), **Save Images to Documents\LanClip**, **Enable Audio Transcription (Groq)**, **Write Audio Text with Image**, **Enable Notifications**, **Show Pairing QR** (`120s` TTL), and **Unpair Device**.
 - **Production Hardening**:
-  - Zero Android runtime disk caches or temp photo files, no app logcat output in release (`CameraXConfig` `Log.ERROR` + R8 log stripping), shared `OkHttpClient` pool with cleanup on exit, and full R8 optimization + signing support.
+  - Zero Android runtime temp photo files, release log stripping (`CameraXConfig` `Log.ERROR` + R8 `keepRules`), single shared `OkHttpClient` pool, `2 MiB` rotating metadata-only Windows logs, and signed R8-optimized Android release builds.
 
 ---
 
@@ -28,21 +37,22 @@ LanClip is a local-first, post-quantum-encrypted LAN camera-to-clipboard bridge 
 
 ```text
 LanClip/
-├── app/                     # Android client (Kotlin, Jetpack Compose, CameraX, ML Kit, Bouncy Castle)
+├── app/                     # Android client (Kotlin, Compose, CameraX, ML Kit, Bouncy Castle)
 │   ├── src/main/
 │   │   ├── java/com/lanclip/app/
-│   │   │   ├── camera/      # In-memory ImageProxy capture, upright rotation & byte-budget sizing
+│   │   │   ├── audio/       # Chunked RAM-only 16 kHz PCM recorder & media bundle encoder
+│   │   │   ├── camera/      # CameraX capture, CaptureQueue (max 5), Crop/Brush geometry & JPEG encoder
 │   │   │   ├── crypto/      # ML-KEM-768 + X25519 handshake, LCLP frames & Keystore-sealed DataStore
 │   │   │   ├── network/     # RFC 1918 validator, Wi-Fi Network monitor & OkHttp LAN client
-│   │   │   ├── qr/          # ML Kit QR pairing frame analyzer
-│   │   │   └── ui/          # Standby Home, ActiveCameraContent (zoom/AF/flash), and ViewModel state
+│   │   │   ├── qr/          # Bundled ML Kit QR pairing frame analyzer
+│   │   │   └── ui/          # Standby Home, ActiveCameraContent, CropImageScreen (Brush/Undo), ViewModel
 │   │   └── keepRules/       # R8 keep rules for ComponentRegistrar constructors & log stripping
-│   └── src/test/            # JVM unit tests (crypto vectors, RFC 1918, state, image sizing, zoom)
+│   └── src/test/            # 61 JVM unit tests across 9 files (crypto, RFC 1918, queue, crop, brush, audio, state)
 ├── windows-host/            # Windows tray receiver (Rust, Win32, Axum, ml-kem, x25519-dalek, DPAPI)
-│   └── src/                 # Adapter selection, LAN HTTP server, QR popup, size slider & CF_DIB clipboard
+│   └── src/                 # 15 modules (37 tests in 12 modules): LAN server, audio/Groq, clipboard & tray UI
 └── docs/
-    ├── ARCHITECTURE.md      # Protocol wire format, crypto flow, and threat model
-    └── VERIFICATION.md      # Firewall rule setup, functional tests, and security checks
+    ├── ARCHITECTURE.md      # HLD, component diagrams, LCLP v1 wire format, security & limits
+    └── VERIFICATION.md      # Firewall setup, build commands, E2E/audio/brush & security checks
 ```
 
 ---
@@ -54,6 +64,7 @@ LanClip/
 - **Windows PC**: Windows 10/11 (`x86_64`), Rust toolchain (`cargo`), and an active Private Wi-Fi profile.
 - **Android Phone**: Android 8.0+ (`minSdk = 26`, `targetSdk = 35`), connected to the same private Wi-Fi network.
 - **Android Build Environment**: JDK 11+ / Android Studio SDK (`compileSdk = 37`).
+- **Optional (Audio Transcription only)**: Set `GROQ_API_KEY_LANCLIP` as a Windows user environment variable (`HKCU\Environment`) and enable audio in the tray menu.
 
 ### 1. Build & Run Windows Host
 
@@ -77,7 +88,7 @@ If prompted by Windows Firewall, allow inbound TCP traffic on port `54821` for t
 From the repository root:
 
 ```powershell
-# Run JVM unit tests
+# Run JVM unit tests (61 tests)
 .\gradlew.bat :app:testDebugUnitTest
 
 # Build debug APK
@@ -104,7 +115,7 @@ Then run:
 .\gradlew.bat :app:assembleRelease
 ```
 
-The signed APK is output to `app/build/outputs/apk/release/app-release.apk`.
+The signed APK is output to `app/build/outputs/apk/release/app-release.apk`. *(If switching from a debug install, uninstall `com.lanclip.app` first due to signing-key mismatch.)*
 
 ---
 
@@ -112,15 +123,18 @@ The signed APK is output to `app/build/outputs/apk/release/app-release.apk`.
 
 1. Launch `lanclip-host.exe` on Windows and click **Show Pairing QR** from the system tray menu.
 2. Open **LanClip** on Android, tap **Scan Pairing QR**, grant camera access when prompted, and point at the QR window.
-3. Once paired, tap **Open Camera**, frame your subject (pinch to zoom, tap to focus, tap the zoom badge to reset to `1.0x`), and press the shutter button.
-4. Use the Windows tray icon to switch modes (**Copy Only (Default)**, **Copy & Auto-Paste**, **Disabled**), adjust the **Image Size** slider (`50 KB` – `Original`), toggle notifications, or **Unpair Device**.
+3. Once paired, tap **Capture** (or share an image from your gallery):
+   - **Camera-only (Crop OFF):** Snaps go straight to your PC via the 5-shot background queue.
+   - **Crop / Review & Voice:** Adjust the wide crop handles or `±90°` rotate, tap **Brush** to white out or mark up inside the crop-focused viewport (pinch to zoom, **Match Paper** / **`+`** picker, thickness slider, **Undo**), optionally attach a voice note, and tap **Send to PC**.
+   - **Audio-only (Camera OFF, Audio ON):** Requests only `RECORD_AUDIO`, opens **Voice Note**, and sends encrypted audio for transcription.
+4. Use the Windows tray icon to switch modes (**Copy Only (Default)**, **Copy & Auto-Paste**, **Disabled**), adjust **Image Size** (`50 KB` – `Original`), toggle **Save Images to Documents\LanClip**, **Enable Audio Transcription (Groq)**, **Write Audio Text with Image**, **Enable Notifications**, or **Unpair Device**.
 
 ---
 
 ## Documentation
 
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Cryptographic protocol specification (`LCLP` v1), adapter selection, and security controls.
-- [docs/VERIFICATION.md](docs/VERIFICATION.md) — Private Firewall setup, build commands, and adversarial security verification steps.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — System/component HLD, `LCLP v1` wire format, security/audio boundary, storage & limits.
+- [docs/VERIFICATION.md](docs/VERIFICATION.md) — Private Firewall setup, build/test commands, E2E/audio/brush checks, and adversarial verification.
 
 ---
 
