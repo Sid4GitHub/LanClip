@@ -3,8 +3,10 @@ package com.lanclip.app.crypto
 import android.content.Context
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.lanclip.app.camera.BrushGeometry
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -21,6 +23,9 @@ data class CropPreferences(
     val cropAfterGalleryShare: Boolean = false,
     val cameraEnabled: Boolean = true,
     val audioEnabled: Boolean = false,
+    val lastBrushColorArgb: Int = BrushGeometry.PRESET_COLORS_ARGB.first(),
+    val lastBrushColorIsPaper: Boolean = false,
+    val customBrushColorsArgb: List<Int> = emptyList(),
 )
 
 data class PairedSession(
@@ -49,6 +54,9 @@ class SessionStore(context: Context) {
         private val KEY_CROP_AFTER_GALLERY_SHARE = booleanPreferencesKey("crop_after_gallery_share")
         private val KEY_CAMERA_ENABLED = booleanPreferencesKey("camera_enabled")
         private val KEY_AUDIO_ENABLED = booleanPreferencesKey("audio_enabled")
+        private val KEY_LAST_BRUSH_COLOR_ARGB = intPreferencesKey("last_brush_color_argb")
+        private val KEY_LAST_BRUSH_COLOR_IS_PAPER = booleanPreferencesKey("last_brush_color_is_paper")
+        private val KEY_CUSTOM_BRUSH_COLORS_ARGB = stringPreferencesKey("custom_brush_colors_argb")
     }
 
     val sessionFlow: Flow<PairedSession?> = appContext.lanClipDataStore.data.map { prefs ->
@@ -62,6 +70,12 @@ class SessionStore(context: Context) {
             cropAfterGalleryShare = prefs[KEY_CROP_AFTER_GALLERY_SHARE] ?: false,
             cameraEnabled = prefs[KEY_CAMERA_ENABLED] ?: true,
             audioEnabled = prefs[KEY_AUDIO_ENABLED] ?: false,
+            lastBrushColorArgb = (prefs[KEY_LAST_BRUSH_COLOR_ARGB]
+                ?: BrushGeometry.PRESET_COLORS_ARGB.first()) or 0xFF000000.toInt(),
+            lastBrushColorIsPaper = prefs[KEY_LAST_BRUSH_COLOR_IS_PAPER] ?: false,
+            customBrushColorsArgb = BrushGeometry.decodeCustomColors(
+                prefs[KEY_CUSTOM_BRUSH_COLORS_ARGB],
+            ),
         )
     }
 
@@ -88,6 +102,19 @@ class SessionStore(context: Context) {
     suspend fun setAudioEnabled(enabled: Boolean) {
         appContext.lanClipDataStore.edit { prefs ->
             prefs[KEY_AUDIO_ENABLED] = enabled
+        }
+    }
+
+    suspend fun setLastBrushColor(
+        colorArgb: Int,
+        isPaperColor: Boolean,
+        customColorsArgb: List<Int>,
+    ) {
+        val opaque = colorArgb or 0xFF000000.toInt()
+        appContext.lanClipDataStore.edit { prefs ->
+            prefs[KEY_LAST_BRUSH_COLOR_ARGB] = opaque
+            prefs[KEY_LAST_BRUSH_COLOR_IS_PAPER] = isPaperColor
+            prefs[KEY_CUSTOM_BRUSH_COLORS_ARGB] = BrushGeometry.encodeCustomColors(customColorsArgb)
         }
     }
 

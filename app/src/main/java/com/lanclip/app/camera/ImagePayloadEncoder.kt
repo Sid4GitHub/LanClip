@@ -5,9 +5,12 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Paint
+import android.graphics.Path
 import androidx.exifinterface.media.ExifInterface
 import androidx.core.graphics.createBitmap
 import androidx.core.graphics.scale
+import androidx.core.graphics.withMatrix
+import androidx.core.graphics.withTranslation
 import com.lanclip.app.crypto.FrameCipher
 import java.io.ByteArrayOutputStream
 import java.util.Arrays
@@ -81,14 +84,22 @@ object ImagePayloadEncoder {
         maxImageKb: Int? = null,
         cropRect: NormalizedCropRect = NormalizedCropRect.FULL,
         rotationDegrees: Int = 0,
+        strokes: List<BrushStroke> = emptyList(),
     ): ImagePayload {
+        require(!source.isRecycled) { "Source bitmap is recycled" }
+        require(source.config != Bitmap.Config.HARDWARE) {
+            "Hardware bitmaps cannot be encoded on a software Canvas"
+        }
         var cropped: Bitmap? = null
+        var painted: Bitmap? = null
         var rotated: Bitmap? = null
         var flattened: Bitmap? = null
         try {
             val deg = CropGeometry.normalizeRotationDegrees(rotationDegrees)
             val (rotW, rotH) = CropGeometry.rotatedDimensions(source.width, source.height, deg)
 
+            var cropOffsetLeft = 0
+            var cropOffsetTop = 0
             val croppedUnrotated = if (!cropRect.isFull) {
                 val pxInRotated = cropRect.toPixelRect(rotW, rotH)
                 val pxInSource = CropGeometry.unrotatePixelCropRect(
@@ -105,6 +116,8 @@ object ImagePayloadEncoder {
                 ) {
                     source
                 } else {
+                    cropOffsetLeft = pxInSource.left
+                    cropOffsetTop = pxInSource.top
                     Bitmap.createBitmap(
                         source,
                         pxInSource.left,
@@ -117,7 +130,54 @@ object ImagePayloadEncoder {
                 source
             }
 
-            val opaque = if (croppedUnrotated.hasAlpha()) {
+            val hasStrokes = strokes.any { it.points.isNotEmpty() }
+            val opaque = if (hasStrokes) {
+                // Single-pass crop-paint-rotate into one ARGB_8888 bitmap (avoids extra rotated copy)
+                val (outW, outH) = CropGeometry.rotatedDimensions(
+                    croppedUnrotated.width,
+                    croppedUnrotated.height,
+                    deg,
+                )
+                val working = createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+                painted = working
+                val canvas = Canvas(working)
+                if (croppedUnrotated.hasAlpha()) {
+                    canvas.drawColor(Color.WHITE)
+                }
+                val matrix = Matrix().apply {
+                    if (deg != 0) {
+                        postRotate(deg.toFloat())
+                        when (deg) {
+                            90 -> postTranslate(croppedUnrotated.height.toFloat(), 0f)
+                            180 -> postTranslate(
+                                croppedUnrotated.width.toFloat(),
+                                croppedUnrotated.height.toFloat(),
+                            )
+                            270 -> postTranslate(0f, croppedUnrotated.width.toFloat())
+                        }
+                    }
+                }
+                canvas.withMatrix(matrix) {
+                    drawBitmap(
+                        croppedUnrotated,
+                        0f,
+                        0f,
+                        if (deg != 0) Paint(Paint.FILTER_BITMAP_FLAG) else null,
+                    )
+                    drawBrushStrokes(
+                        canvas = this,
+                        strokes = strokes,
+                        sourceWidth = source.width,
+                        sourceHeight = source.height,
+                        offsetLeftPx = cropOffsetLeft,
+                        offsetTopPx = cropOffsetTop,
+                    )
+                }
+                // Release intermediate cropped bitmap early before scaling/JPEG compression
+                cropped?.takeIf { !it.isRecycled }?.recycle()
+                cropped = null
+                working
+            } else if (croppedUnrotated.hasAlpha()) {
                 val (outW, outH) = CropGeometry.rotatedDimensions(
                     croppedUnrotated.width,
                     croppedUnrotated.height,
@@ -206,7 +266,65 @@ object ImagePayloadEncoder {
         } finally {
             flattened?.takeIf { !it.isRecycled }?.recycle()
             rotated?.takeIf { !it.isRecycled }?.recycle()
+            painted?.takeIf { !it.isRecycled }?.recycle()
             cropped?.takeIf { !it.isRecycled }?.recycle()
+        }
+    }
+
+    private fun drawBrushStrokes(
+        canvas: Canvas,
+        strokes: List<BrushStroke>,
+        sourceWidth: Int,
+        sourceHeight: Int,
+        offsetLeftPx: Int,
+        offsetTopPx: Int,
+    ) {
+        val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+        val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+        }
+        val path = Path()
+        val w = sourceWidth.toFloat()
+        val h = sourceHeight.toFloat()
+
+        canvas.withTranslation(-offsetLeftPx.toFloat(), -offsetTopPx.toFloat()) {
+            for (stroke in strokes) {
+                val pts = stroke.points.filter { it.x.isFinite() && it.y.isFinite() }
+                if (pts.isEmpty()) continue
+                val opaqueColor = stroke.colorArgb or Color.BLACK
+                val sw = BrushGeometry.strokeWidthPx(
+                    widthFraction = stroke.widthFraction,
+                    sourceWidth = sourceWidth,
+                    sourceHeight = sourceHeight,
+                )
+                if (pts.size == 1) {
+                    dotPaint.color = opaqueColor
+                    drawCircle(pts[0].x * w, pts[0].y * h, sw / 2f, dotPaint)
+                } else {
+                    path.reset()
+                    path.moveTo(pts[0].x * w, pts[0].y * h)
+                    if (pts.size == 2) {
+                        path.lineTo(pts[1].x * w, pts[1].y * h)
+                    } else {
+                        for (i in 1 until pts.size - 1) {
+                            val currX = pts[i].x * w
+                            val currY = pts[i].y * h
+                            val midX = (currX + pts[i + 1].x * w) / 2f
+                            val midY = (currY + pts[i + 1].y * h) / 2f
+                            path.quadTo(currX, currY, midX, midY)
+                        }
+                        val last = pts.last()
+                        path.lineTo(last.x * w, last.y * h)
+                    }
+                    strokePaint.color = opaqueColor
+                    strokePaint.strokeWidth = sw
+                    drawPath(path, strokePaint)
+                }
+            }
         }
     }
 

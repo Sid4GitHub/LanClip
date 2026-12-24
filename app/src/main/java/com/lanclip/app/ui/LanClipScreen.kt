@@ -111,6 +111,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Observer
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.lanclip.app.camera.BrushStroke
 import com.lanclip.app.camera.CameraXImagePayloadProvider
 import com.lanclip.app.camera.ImagePayloadProvider
 import com.lanclip.app.camera.MAX_CAPTURE_QUEUE_SIZE
@@ -152,7 +153,8 @@ fun LanClipScreen(
     onStartRecording: () -> Unit = {},
     onStopRecording: () -> Unit = {},
     onDiscardRecording: () -> Unit = {},
-    onConfirmCrop: (NormalizedCropRect, Int) -> Unit,
+    onSelectBrushColor: (Int, Boolean, List<Int>) -> Unit = { _, _, _ -> },
+    onConfirmCrop: (NormalizedCropRect, Int, List<BrushStroke>) -> Unit,
     onCancelCrop: () -> Unit,
     onQrDecoded: (com.lanclip.app.crypto.PairingQrData) -> Unit,
     onQrInvalid: (String) -> Unit,
@@ -191,6 +193,10 @@ fun LanClipScreen(
             onStartRecording = onStartRecording,
             onStopRecording = onStopRecording,
             onDiscardRecording = onDiscardRecording,
+            brushColorArgb = uiState.lastBrushColorArgb,
+            isPaperColorActive = uiState.lastBrushColorIsPaper,
+            customColorsArgb = uiState.customBrushColorsArgb,
+            onSelectBrushColor = onSelectBrushColor,
             onConfirmCrop = onConfirmCrop,
             onCancelCrop = onCancelCrop,
         )

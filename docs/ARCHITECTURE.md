@@ -41,8 +41,9 @@ flowchart TB
     Crypto --> Net
 ```
 
-- **UI & Lifecycle:** Opens in **Standby Home** (`CameraMode.OFF`). CameraX unmounts on close, `ON_STOP`, device lock (`ACTION_SCREEN_OFF`), or 60s idle. `LanClipApplication` caps CameraX logs at `Log.ERROR` and limits probing to the back camera.
+- **UI & Lifecycle:** Opens in **Standby Home** (`CameraMode.OFF`). CameraX unmounts on close, `ON_STOP`, device lock (`ACTION_SCREEN_OFF`), or 60s idle; status reconnects on resume / unlock (`ACTION_USER_PRESENT`). `LanClipApplication` caps CameraX logs at `Log.ERROR` and limits probing to the back camera.
 - **Capture & Queue:** Non-crop shots go into `CaptureQueue` (`max 5`, `500ms` cooldown) as compressed JPEGs so rapid snaps don't pile up ~48 MB bitmaps in RAM. Crop mode and `ACTION_SEND` gallery shares stay in memory (`content://` only, EXIF-rotated).
+- **Crop & Brush / Whitener:** `CropImageScreen` uses wide, unclipped handles (`42dp` corner / `32dp` edge hit zones, `12dp` Crop-mode inset, adaptive tight-crop clamping). **Brush** starts disabled (`isBrushMode = false`) on every photo, fits only `cropRect` to the viewport (`1×–5×` pinch-zoom/pan, `NaN`/zero zoom guard, stray-dot cancellation), stores opaque midpoint Bézier strokes in unrotated source `[0, 1]` coords (`MAX_STROKES = 200`, `MAX_POINTS_PER_STROKE = 2000`), offers **White** + Uni-ball Air Micro **Black/Blue/Red** presets + **Match Paper** (`11×11` 85th-pct) + **`+` exact picker** (`3×3` median, max 2 custom swatches), and provides a unified 50-step **Undo** stack (strokes, crop, rotate, Reset). `ImagePayloadEncoder` runs a single crop-paint-rotate pass into one `ARGB_8888` bitmap (no duplicate rotated copy).
 - **Audio:** `AudioPayloadRecorder` captures 16 kHz mono 16-bit PCM into fixed `16 KiB` chunks (no `ByteArrayOutputStream` resize leftovers), stops immediately on OS mic-silence or lock, and zeroes every buffer on exit.
 - **Crypto & Net:** Bouncy Castle lightweight classes avoid Android's stripped `"BC"` provider. `SessionStore` locks and persists `SeqNum` *before* encryption; `LanClipClient` shares one `OkHttpClient` pool bound to the Wi-Fi `Network`.
 
@@ -216,7 +217,7 @@ All routes require `POST` + `X-LanClip-Client: android-v1`.
 | Side | Location | Contents / Defaults |
 | :--- | :--- | :--- |
 | Android | Keystore `lanclip_session_master_v1` | Hardware-backed AES-256-GCM wrapping key (non-exportable) |
-| Android | DataStore `lanclip_session` | Sealed session JSON + UX flags (`cropCamera=false`, `cropGallery=false`, `camera=true`, `audio=false`); excluded from backups (`allowBackup="false"`) |
+| Android | DataStore `lanclip_session` | Sealed session JSON + UX flags (`cropCamera=false`, `cropGallery=false`, `camera=true`, `audio=false`) + brush color prefs (`last_brush_color_argb`, `last_brush_color_is_paper`, `custom_brush_colors_argb`, max 2 hex CSV, kept on `clearSession()`); excluded from backups (`allowBackup="false"`) |
 | Windows | `%LOCALAPPDATA%\LanClip\session.bin` | DPAPI-sealed session + `last_seq_num` + `paired_mac` (atomic `.tmp` write, deleted on Unpair) |
 | Windows | `%LOCALAPPDATA%\LanClip\prefs.json` | `notifications_enabled: true`, `max_image_kb: null`, `save_to_documents: false`, `audio_enabled: false`, `audio_write_enabled: false` |
 | Windows | `%LOCALAPPDATA%\LanClip\lanclip.log` | Metadata-only logs (no keys, bytes, or transcripts), rotates at `2 MiB` to `.log.1` |
@@ -225,7 +226,7 @@ All routes require `POST` + `X-LanClip-Client: android-v1`.
 
 **Release logging:** Android R8 ([rules.keep](../app/src/main/keepRules/rules.keep)) strips `Log.v/d/i/w` while keeping `ComponentRegistrar.<init>()` for ML Kit.
 
-**Media limits:** `Original` encodes at `<= 4096px`, JPEG `q=90`; bounded sizes (`50–2900 KB`) scale to `720–2048px` (`320px` floor, quality passes `82/68/55/42` then `×0.8` shrink at `68/52/38`). Alpha composites onto `#FFFFFF`. Audio accepts `0.15s–120s` (`4.8 KB`–`3.84 MB` PCM, `<= 4 MB` WAV).
+**Media & editor limits:** `Original` encodes at `<= 4096px`, JPEG `q=90`; bounded sizes (`50–2900 KB`) scale to `720–2048px` (`320px` floor, quality passes `82/68/55/42` then `×0.8` shrink at `68/52/38`). Alpha composites onto `#FFFFFF`. Audio accepts `0.15s–120s` (`4.8 KB`–`3.84 MB` PCM, `<= 4 MB` WAV). Brush caps at `200` strokes, `2000` points/stroke, `50` undo steps, `2` custom swatches, `1×–5×` zoom (`50×` effective spacing cap), and `MIN_CANVAS = 0.0002f`.
 
 <details>
 <summary><strong>Image Size Slider Tick Math (0–100)</strong></summary>
@@ -255,9 +256,9 @@ All routes require `POST` + `X-LanClip-Client: android-v1`.
 <details>
 <summary><strong>Code & Test Map</strong></summary>
 
-- **Android (`app/src/main/java/com/lanclip/app/`):** `MainActivity.kt`, `LanClipApplication.kt`, `ui/` (`LanClipScreen`, `CropImageScreen`, `LanClipViewModel`), `camera/` (`CameraXImagePayloadProvider`, `CaptureQueue`, `ImagePayloadEncoder`, `CropGeometry`, `SharedImageDecoder`), `audio/` (`AudioPayloadRecorder`), `crypto/` (`HybridKemHandshake`, `FrameCipher`, `KeystoreCipher`, `SessionStore`), `network/` (`LanClipClient`, `Rfc1918Validator`, `WifiNetworkMonitor`), `qr/` (`QrPairingAnalyzer`).
-- **Android tests (`.\gradlew.bat :app:testDebugUnitTest`):** `CryptoProtocolTest`, `Rfc1918ValidatorTest`, `CaptureQueueTest`, `CropGeometryTest`, `ImageSizingTest`, `CameraZoomTest`, `AudioPayloadTest`, `LanClipStateTest`.
-- **Windows (`windows-host/src/`):** `main.rs`, `state.rs`, `network.rs`, `security.rs`, `server.rs`, `crypto.rs`, `audio.rs`, `groq_client.rs`, `clipboard.rs`, `persistence.rs`, `tray.rs`, `qr_window.rs`, `size_slider_window.rs`, `notify.rs`, `error.rs` (unit tests inside 12 of the 15 modules; run `cargo test` in `windows-host/`).
+- **Android (`app/src/main/java/com/lanclip/app/`):** `MainActivity.kt`, `LanClipApplication.kt`, `ui/` (`LanClipScreen`, `CropImageScreen`, `LanClipViewModel`), `camera/` (`CameraXImagePayloadProvider`, `CaptureQueue`, `ImagePayloadEncoder`, `CropGeometry`, `BrushStroke`, `SharedImageDecoder`), `audio/` (`AudioPayloadRecorder`), `crypto/` (`HybridKemHandshake`, `FrameCipher`, `KeystoreCipher`, `SessionStore`), `network/` (`LanClipClient`, `Rfc1918Validator`, `WifiNetworkMonitor`), `qr/` (`QrPairingAnalyzer`).
+- **Android tests (`.\gradlew.bat :app:testDebugUnitTest` — 61 tests, 9 files):** `CryptoProtocolTest`, `Rfc1918ValidatorTest`, `CaptureQueueTest`, `CropGeometryTest`, `BrushGeometryTest`, `ImageSizingTest`, `CameraZoomTest`, `AudioPayloadTest`, `LanClipStateTest`.
+- **Windows (`windows-host/src/`):** `main.rs`, `state.rs`, `network.rs`, `security.rs`, `server.rs`, `crypto.rs`, `audio.rs`, `groq_client.rs`, `clipboard.rs`, `persistence.rs`, `tray.rs`, `qr_window.rs`, `size_slider_window.rs`, `notify.rs`, `error.rs` (37 unit tests across 12 of the 15 modules; run `cargo test` in `windows-host/`).
 - **Firewall & E2E checks:** See [VERIFICATION.md](VERIFICATION.md).
 
 </details>
