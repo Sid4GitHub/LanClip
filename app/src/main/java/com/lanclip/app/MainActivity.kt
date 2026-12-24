@@ -224,6 +224,7 @@ class MainActivity : ComponentActivity() {
                     onStartRecording = launchStartRecording,
                     onStopRecording = viewModel::stopAudioRecording,
                     onDiscardRecording = viewModel::discardAudioRecording,
+                    onSelectBrushColor = viewModel::setLastBrushColor,
                     onConfirmCrop = viewModel::confirmCrop,
                     onCancelCrop = viewModel::cancelCrop,
                     onQrDecoded = viewModel::onQrDecoded,

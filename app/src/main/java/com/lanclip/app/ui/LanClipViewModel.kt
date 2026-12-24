@@ -12,6 +12,8 @@ import com.lanclip.app.audio.AudioPayload
 import com.lanclip.app.audio.AudioPayloadRecorder
 import com.lanclip.app.audio.AudioRecordOutcome
 import com.lanclip.app.audio.MediaBundleEncoder
+import com.lanclip.app.camera.BrushGeometry
+import com.lanclip.app.camera.BrushStroke
 import com.lanclip.app.camera.CameraXImagePayloadProvider
 import com.lanclip.app.camera.CaptureQueue
 import com.lanclip.app.camera.CapturedRawFrame
@@ -100,6 +102,9 @@ data class LanClipUiState(
     val audioAmplitude: Float = 0f,
     val recordedAudioBytes: Int = 0,
     val pendingCrop: PendingCropState? = null,
+    val lastBrushColorArgb: Int = BrushGeometry.PRESET_COLORS_ARGB.first(),
+    val lastBrushColorIsPaper: Boolean = false,
+    val customBrushColorsArgb: List<Int> = emptyList(),
     val maxImageKb: Int? = null,
     val shutterFlashTick: Long = 0L,
     val feedbackMessage: String? = null,
@@ -372,6 +377,9 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
                         cropAfterGalleryShare = prefs.cropAfterGalleryShare,
                         cameraEnabled = prefs.cameraEnabled,
                         audioEnabled = prefs.audioEnabled,
+                        lastBrushColorArgb = prefs.lastBrushColorArgb,
+                        lastBrushColorIsPaper = prefs.lastBrushColorIsPaper,
+                        customBrushColorsArgb = prefs.customBrushColorsArgb,
                     )
                 }
             }
@@ -517,6 +525,32 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
             viewModelScope.launch { sessionStore.setAudioEnabled(enabled) }
         } else {
             scheduleFeedbackClear()
+        }
+    }
+
+    fun setLastBrushColor(
+        colorArgb: Int,
+        isPaperColor: Boolean,
+        customColorsArgb: List<Int>,
+    ) {
+        val opaque = colorArgb or 0xFF000000.toInt()
+        val boundedCustom = customColorsArgb
+            .map { it or 0xFF000000.toInt() }
+            .distinct()
+            .takeLast(BrushGeometry.MAX_CUSTOM_SWATCHES)
+        _uiState.update {
+            it.copy(
+                lastBrushColorArgb = opaque,
+                lastBrushColorIsPaper = isPaperColor,
+                customBrushColorsArgb = boundedCustom,
+            )
+        }
+        viewModelScope.launch {
+            sessionStore.setLastBrushColor(
+                colorArgb = opaque,
+                isPaperColor = isPaperColor,
+                customColorsArgb = boundedCustom,
+            )
         }
     }
 
@@ -1303,7 +1337,11 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
         showFeedback("Microphone permission is required to record voice notes")
     }
 
-    fun confirmCrop(cropRect: NormalizedCropRect, rotationDegrees: Int = 0) {
+    fun confirmCrop(
+        cropRect: NormalizedCropRect,
+        rotationDegrees: Int = 0,
+        strokes: List<BrushStroke> = emptyList(),
+    ) {
         val currentState = _uiState.value
         val crop = currentState.pendingCrop ?: return
         if (currentState.isCapturing || currentState.isRecordingAudio) return
@@ -1339,6 +1377,18 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
                     ) {
                         discardAudioRecording()
                     }
+                } else if (bitmap.isRecycled) {
+                    _uiState.update {
+                        it.copy(
+                            pendingCrop = null,
+                            cameraMode = LanClipStateTransitions.cameraModeAfterCropCancel(
+                                source = crop.source,
+                                status = it.status,
+                                cameraEnabled = it.cameraEnabled,
+                            ),
+                            feedbackMessage = "Image is no longer available — please recapture",
+                        )
+                    }
                 } else {
                     val targetMaxKb = _uiState.value.maxImageKb
                     val imgPayload = withContext(Dispatchers.Default) {
@@ -1347,6 +1397,7 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
                             maxImageKb = targetMaxKb,
                             cropRect = cropRect,
                             rotationDegrees = rotationDegrees,
+                            strokes = strokes,
                         )
                     }
                     val summaryNoun = if (crop.source == CropSource.CAMERA) "snap" else "shared photo"
@@ -1382,6 +1433,10 @@ class LanClipViewModel(application: Application) : AndroidViewModel(application)
                             cropSourceForReturn = crop.source,
                         )
                     }
+                }
+            } catch (_: OutOfMemoryError) {
+                _uiState.update {
+                    it.copy(feedbackMessage = "Low memory — try cropping smaller or lowering size")
                 }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
