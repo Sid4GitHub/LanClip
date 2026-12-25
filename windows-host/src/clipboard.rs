@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fs::OpenOptions;
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
@@ -6,14 +7,19 @@ use std::time::Duration;
 use anyhow::{anyhow, Context, Result};
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
-use image::{DynamicImage, GenericImageView, ImageFormat, ImageReader, Limits};
+use image::{
+    DynamicImage, GenericImageView, ImageFormat, ImageReader, Limits, RgbImage, RgbaImage,
+};
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
 use windows::Win32::Graphics::Gdi::{BITMAPINFOHEADER, BI_RGB};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
-use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
+};
 use windows::Win32::System::Ole::{CF_DIB, CF_UNICODETEXT};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -22,8 +28,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{FOLDERID_Documents, SHGetKnownFolderPath, KF_FLAG_CREATE};
 
-use crate::error::AppError;
+use zeroize::{Zeroize, Zeroizing};
 
+use crate::error::AppError;
 use crate::state::clamp_image_kb;
 
 const MAX_IMAGE_DIM: u32 = 4096;
@@ -42,52 +49,61 @@ pub fn target_max_edge_for_kb(max_kb: u32) -> u32 {
 }
 
 fn encode_jpeg_len(img: &DynamicImage, quality: u8) -> usize {
-    let rgb = img.to_rgb8();
-    let mut out = Vec::with_capacity(64 * 1024);
+    let rgb = match img.as_rgb8() {
+        Some(rgb) => Cow::Borrowed(rgb),
+        None => Cow::Owned(img.to_rgb8()),
+    };
+    let mut out = Vec::with_capacity(256 * 1024);
     let mut enc = JpegEncoder::new_with_quality(&mut out, quality);
-    if enc.encode_image(&rgb).is_ok() {
+    if enc.encode_image(&*rgb).is_ok() {
         out.len()
     } else {
         usize::MAX
     }
 }
 
+/// Shrinks the picture until it fits the size limit. Every size is made from the original, so
+/// repeated steps do not blur it. Returns whether it was resized.
 fn apply_image_size_budget(
-    mut dyn_img: DynamicImage,
+    original: DynamicImage,
     encoded_bytes_len: usize,
     max_image_kb: Option<u32>,
 ) -> (DynamicImage, bool) {
     let Some(target_kb) = clamp_image_kb(max_image_kb) else {
-        return (dyn_img, false);
+        return (original, false);
     };
     let max_bytes = (target_kb as usize) * 1024;
     let target_edge = target_max_edge_for_kb(target_kb);
-    let (w, h) = dyn_img.dimensions();
+    let longest = |img: &DynamicImage| img.width().max(img.height());
 
-    if encoded_bytes_len <= max_bytes && w.max(h) <= target_edge {
-        return (dyn_img, false);
+    let mut edge = longest(&original);
+    if encoded_bytes_len <= max_bytes && edge <= target_edge {
+        return (original, false);
+    }
+    let shrink = |edge: u32| original.resize(edge, edge, FilterType::Triangle);
+    let mut resized = None;
+    if edge > target_edge {
+        edge = target_edge;
+        resized = Some(shrink(edge));
     }
 
-    let mut was_resized = false;
-    if w.max(h) > target_edge {
-        dyn_img = dyn_img.resize(target_edge, target_edge, FilterType::Triangle);
-        was_resized = true;
+    // The slider may have been lowered after the phone encoded the photo.
+    while edge > MIN_RESIZE_EDGE {
+        let len = encode_jpeg_len(resized.as_ref().unwrap_or(&original), 65);
+        if len <= max_bytes {
+            break;
+        }
+        // File size follows the pixel count, so its square root gives the edge. Aim slightly low.
+        let scale = (max_bytes as f64 / len as f64).sqrt() * 0.97;
+        let next = (f64::from(edge) * scale.clamp(0.5, 0.95)).round() as u32;
+        edge = next.clamp(MIN_RESIZE_EDGE, edge - 1);
+        resized = Some(shrink(edge));
     }
-
-    // If re-encoding still exceeds target_kb (e.g. slider was lowered on PC after capture),
-    // proportionally shrink dimensions down toward the 320px floor until JPEG fits.
-    let mut edge = dyn_img.dimensions().0.max(dyn_img.dimensions().1);
-    while edge > MIN_RESIZE_EDGE && encode_jpeg_len(&dyn_img, 65) > max_bytes {
-        let next_edge = ((edge as f32) * 0.8).round() as u32;
-        let bounded_next = next_edge.clamp(MIN_RESIZE_EDGE, edge - 1);
-        dyn_img = dyn_img.resize(bounded_next, bounded_next, FilterType::Triangle);
-        edge = dyn_img.dimensions().0.max(dyn_img.dimensions().1);
-        was_resized = true;
+    match resized {
+        Some(img) => (img, true),
+        None => (original, false),
     }
-
-    (dyn_img, was_resized)
 }
-
 pub fn documents_lanclip_dir() -> Result<PathBuf> {
     unsafe {
         if let Ok(pwstr) = SHGetKnownFolderPath(&FOLDERID_Documents, KF_FLAG_CREATE, None) {
@@ -160,7 +176,10 @@ pub fn save_validated_image_to_dir(
         }
     }
 
-    Err(anyhow!("Could not allocate unique filename in {}", dir.display()))
+    Err(anyhow!(
+        "Could not allocate unique filename in {}",
+        dir.display()
+    ))
 }
 
 struct ClipboardGuard;
@@ -173,15 +192,128 @@ impl Drop for ClipboardGuard {
     }
 }
 
+enum Pixels {
+    Rgb(RgbImage),
+    /// Drawn over white, because CF_DIB has no transparency here.
+    Rgba(RgbaImage),
+}
+
+/// A decoded picture that is written as a bottom-up 24-bit CF_DIB straight into its destination.
+pub struct Dib {
+    pixels: Pixels,
+    width: usize,
+    height: usize,
+}
+
+impl Drop for Dib {
+    fn drop(&mut self) {
+        match &mut self.pixels {
+            Pixels::Rgb(img) => std::mem::take(img).into_raw().zeroize(),
+            Pixels::Rgba(img) => std::mem::take(img).into_raw().zeroize(),
+        }
+    }
+}
+
+impl Dib {
+    const HEADER_LEN: usize = std::mem::size_of::<BITMAPINFOHEADER>();
+
+    fn new(img: DynamicImage) -> Result<Self, AppError> {
+        let (width, height) = img.dimensions();
+        if width == 0 || height == 0 || width > MAX_IMAGE_DIM || height > MAX_IMAGE_DIM {
+            return Err(AppError::InvalidImage(
+                "Image dimensions out of allowed bounds".into(),
+            ));
+        }
+        let pixels = if img.color().has_alpha() {
+            Pixels::Rgba(img.into_rgba8())
+        } else {
+            Pixels::Rgb(img.into_rgb8())
+        };
+        Ok(Self {
+            pixels,
+            width: width as usize,
+            height: height as usize,
+        })
+    }
+
+    /// Rows are padded to a multiple of four bytes.
+    fn stride(&self) -> usize {
+        (self.width * 3 + 3) & !3
+    }
+
+    pub fn byte_len(&self) -> usize {
+        Self::HEADER_LEN + self.stride() * self.height
+    }
+
+    /// `out` must be exactly [`Self::byte_len`] bytes.
+    fn write_into(&self, out: &mut [u8]) {
+        assert_eq!(out.len(), self.byte_len());
+        let (header_bytes, body) = out.split_at_mut(Self::HEADER_LEN);
+        let header = BITMAPINFOHEADER {
+            biSize: Self::HEADER_LEN as u32,
+            biWidth: self.width as i32,
+            biHeight: self.height as i32, // Positive height = bottom-up DIB scanline order
+            biPlanes: 1,
+            biBitCount: 24,
+            biCompression: BI_RGB.0,
+            biSizeImage: body.len() as u32,
+            ..Default::default()
+        };
+        // SAFETY: the header is plain data and both sides are HEADER_LEN bytes long.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                &header as *const BITMAPINFOHEADER as *const u8,
+                header_bytes.as_mut_ptr(),
+                Self::HEADER_LEN,
+            );
+        }
+
+        let row_len = self.width * 3;
+        let rows = body.chunks_exact_mut(self.stride()).rev();
+        match &self.pixels {
+            Pixels::Rgb(img) => {
+                for (dst, src) in rows.zip(img.as_raw().chunks_exact(row_len)) {
+                    let (dst, padding) = dst.split_at_mut(row_len);
+                    for (d, s) in dst
+                        .as_chunks_mut::<3>()
+                        .0
+                        .iter_mut()
+                        .zip(src.as_chunks::<3>().0)
+                    {
+                        *d = [s[2], s[1], s[0]];
+                    }
+                    padding.fill(0);
+                }
+            }
+            Pixels::Rgba(img) => {
+                for (dst, src) in rows.zip(img.as_raw().chunks_exact(self.width * 4)) {
+                    let (dst, padding) = dst.split_at_mut(row_len);
+                    for (d, s) in dst
+                        .as_chunks_mut::<3>()
+                        .0
+                        .iter_mut()
+                        .zip(src.as_chunks::<4>().0)
+                    {
+                        let alpha = u16::from(s[3]);
+                        let over_white =
+                            |c: u8| ((u16::from(c) * alpha + 255 * (255 - alpha)) / 255) as u8;
+                        *d = [over_white(s[2]), over_white(s[1]), over_white(s[0])];
+                    }
+                    padding.fill(0);
+                }
+            }
+        }
+    }
+}
+
 /// Decodes JPEG or WebP bytes under strict memory/dimension limits, optionally enforces the
-/// configured max image size budget, optionally saves to Documents\LanClip, composites alpha onto
-/// opaque white (#FFFFFF), and builds a bottom-up Win32 CF_DIB buffer.
+/// configured max image size budget and optionally saves to Documents\LanClip.
 pub fn decode_and_process_image(
     encoded: &[u8],
     format: ImageFormat,
     max_image_kb: Option<u32>,
     save_to_documents: bool,
-) -> Result<(Vec<u8>, Option<PathBuf>), AppError> {
+) -> Result<(Dib, Option<PathBuf>), AppError> {
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_IMAGE_DIM);
     limits.max_image_height = Some(MAX_IMAGE_DIM);
@@ -207,91 +339,20 @@ pub fn decode_and_process_image(
     } else {
         None
     };
-
-    let rgba = sized.to_rgba8();
-    let (width, height) = rgba.dimensions();
-    if width == 0 || height == 0 || width > MAX_IMAGE_DIM || height > MAX_IMAGE_DIM {
-        return Err(AppError::InvalidImage("Image dimensions out of allowed bounds".into()));
-    }
-
-    let stride = ((width as usize) * 3 + 3) & !3;
-    let pixel_bytes_len = stride
-        .checked_mul(height as usize)
-        .ok_or_else(|| AppError::InvalidImage("DIB pixel size overflow".into()))?;
-    let header_size = std::mem::size_of::<BITMAPINFOHEADER>();
-    debug_assert_eq!(header_size, 40);
-
-    let header = BITMAPINFOHEADER {
-        biSize: header_size as u32,
-        biWidth: width as i32,
-        biHeight: height as i32, // Positive height = bottom-up DIB scanline order
-        biPlanes: 1,
-        biBitCount: 24,
-        biCompression: BI_RGB.0,
-        biSizeImage: pixel_bytes_len as u32,
-        biXPelsPerMeter: 0,
-        biYPelsPerMeter: 0,
-        biClrUsed: 0,
-        biClrImportant: 0,
-    };
-
-    let mut dib = vec![0u8; header_size + pixel_bytes_len];
-    unsafe {
-        std::ptr::copy_nonoverlapping(
-            &header as *const BITMAPINFOHEADER as *const u8,
-            dib.as_mut_ptr(),
-            header_size,
-        );
-    }
-
-    let src = rgba.as_raw();
-    let dst_pixels = &mut dib[header_size..];
-
-    // Write rows bottom-up (y = height - 1 down to 0) in BGR order with 4-byte row padding.
-    for row_idx in 0..height as usize {
-        let src_y = (height as usize) - 1 - row_idx;
-        let src_row_start = src_y * (width as usize) * 4;
-        let dst_row_start = row_idx * stride;
-
-        for x in 0..width as usize {
-            let sp = src_row_start + x * 4;
-            let r = src[sp] as u16;
-            let g = src[sp + 1] as u16;
-            let b = src[sp + 2] as u16;
-            let a = src[sp + 3] as u16;
-
-            let (out_r, out_g, out_b) = if a == 255 {
-                (r as u8, g as u8, b as u8)
-            } else if a == 0 {
-                (255u8, 255u8, 255u8)
-            } else {
-                let inv = 255 - a;
-                (
-                    ((r * a + 255 * inv) / 255) as u8,
-                    ((g * a + 255 * inv) / 255) as u8,
-                    ((b * a + 255 * inv) / 255) as u8,
-                )
-            };
-
-            let dp = dst_row_start + x * 3;
-            dst_pixels[dp] = out_b;
-            dst_pixels[dp + 1] = out_g;
-            dst_pixels[dp + 2] = out_r;
-        }
-    }
-
-    Ok((dib, saved_path))
+    Ok((Dib::new(sized)?, saved_path))
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn decode_to_dib_bytes(
     encoded: &[u8],
     format: ImageFormat,
     max_image_kb: Option<u32>,
 ) -> Result<Vec<u8>, AppError> {
-    decode_and_process_image(encoded, format, max_image_kb, false).map(|(dib, _)| dib)
+    let (dib, _) = decode_and_process_image(encoded, format, max_image_kb, false)?;
+    let mut out = vec![0xEE; dib.byte_len()];
+    dib.write_into(&mut out);
+    Ok(out)
 }
-
 pub fn encode_utf16_nul(text: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity((text.len() + 1) * 2);
     for unit in text.chars().filter(|&c| c != '\0').flat_map(|c| {
@@ -304,19 +365,41 @@ pub fn encode_utf16_nul(text: &str) -> Vec<u8> {
     out
 }
 
-unsafe fn alloc_global_bytes(bytes: &[u8]) -> Result<HGLOBAL> {
-    let h_mem = GlobalAlloc(GMEM_MOVEABLE, bytes.len())
+/// One clipboard format's content.
+enum ClipData<'a> {
+    Image(&'a Dib),
+    Bytes(Zeroizing<Vec<u8>>),
+}
+
+impl ClipData<'_> {
+    fn byte_len(&self) -> usize {
+        match self {
+            Self::Image(dib) => dib.byte_len(),
+            Self::Bytes(bytes) => bytes.len(),
+        }
+    }
+
+    fn write_into(&self, out: &mut [u8]) {
+        match self {
+            Self::Image(dib) => dib.write_into(out),
+            Self::Bytes(bytes) => out.copy_from_slice(bytes),
+        }
+    }
+}
+
+unsafe fn alloc_global(data: &ClipData) -> Result<HGLOBAL> {
+    let len = data.byte_len();
+    let h_mem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, len)
         .map_err(|e| anyhow!("GlobalAlloc failed: {e}"))?;
     let locked = GlobalLock(h_mem);
     if locked.is_null() {
         let _ = GlobalFree(HGLOBAL(h_mem.0));
         return Err(anyhow!("GlobalLock returned null"));
     }
-    std::ptr::copy_nonoverlapping(bytes.as_ptr(), locked as *mut u8, bytes.len());
+    data.write_into(std::slice::from_raw_parts_mut(locked as *mut u8, len));
     let _ = GlobalUnlock(h_mem);
     Ok(h_mem)
 }
-
 unsafe fn open_clipboard_with_retry() -> Result<ClipboardGuard> {
     for attempt in 0..CLIPBOARD_OPEN_ATTEMPTS {
         if OpenClipboard(None).is_ok() {
@@ -329,98 +412,96 @@ unsafe fn open_clipboard_with_retry() -> Result<ClipboardGuard> {
     Err(anyhow!("OpenClipboard failed after retries"))
 }
 
-pub fn write_dib_to_clipboard(dib_bytes: &[u8]) -> Result<()> {
-    unsafe {
-        let h_mem = alloc_global_bytes(dib_bytes)?;
-        let _guard = match open_clipboard_with_retry() {
-            Ok(g) => g,
-            Err(e) => {
-                let _ = GlobalFree(h_mem);
-                return Err(e);
+/// Formats that keep an entry out of Win+V history, cloud sync and clipboard monitors.
+/// The first two are read as a DWORD, where 0 means "no". The third only has to be present.
+const PRIVACY_FORMATS: [PCWSTR; 3] = [
+    w!("CanIncludeInClipboardHistory"),
+    w!("CanUploadToCloudClipboard"),
+    w!("ExcludeClipboardContentFromMonitorProcessing"),
+];
+
+/// Lists what to place on the clipboard. Privacy formats come first, so content is never
+/// present without them.
+fn clipboard_entries<'a>(
+    dib: Option<&'a Dib>,
+    text: Option<&str>,
+    allow_history: bool,
+) -> Result<Vec<(u32, ClipData<'a>)>> {
+    let mut entries = Vec::with_capacity(5);
+    if !allow_history {
+        for name in PRIVACY_FORMATS {
+            let id = unsafe { RegisterClipboardFormatW(name) };
+            if id == 0 {
+                return Err(anyhow!("Could not register a clipboard privacy format"));
             }
-        };
-        if let Err(e) = EmptyClipboard() {
-            let _ = GlobalFree(h_mem);
-            return Err(anyhow!("EmptyClipboard failed: {e}"));
-        }
-        match SetClipboardData(CF_DIB.0 as u32, HANDLE(h_mem.0)) {
-            Ok(_) => Ok(()),
-            Err(e) => {
-                let _ = GlobalFree(h_mem);
-                Err(anyhow!("SetClipboardData(CF_DIB) failed: {e}"))
-            }
+            entries.push((id, ClipData::Bytes(0u32.to_le_bytes().to_vec().into())));
         }
     }
+    if let Some(dib) = dib {
+        entries.push((CF_DIB.0 as u32, ClipData::Image(dib)));
+    }
+    if let Some(text) = text {
+        entries.push((
+            CF_UNICODETEXT.0 as u32,
+            ClipData::Bytes(encode_utf16_nul(text).into()),
+        ));
+    }
+    Ok(entries)
 }
 
-pub fn write_text_to_clipboard(text: &str) -> Result<()> {
-    let utf16_bytes = encode_utf16_nul(text);
+/// Replaces the clipboard in one transaction. If any format fails, the clipboard is left empty
+/// rather than holding content without its privacy formats.
+fn write_clipboard(dib: Option<&Dib>, text: Option<&str>, allow_history: bool) -> Result<()> {
+    let entries = clipboard_entries(dib, text, allow_history)?;
+    let mut handles: Vec<(u32, HGLOBAL)> = Vec::with_capacity(entries.len());
     unsafe {
-        let h_mem = alloc_global_bytes(&utf16_bytes)?;
+        let free = |handles: &[(u32, HGLOBAL)]| {
+            for (_, handle) in handles {
+                let _ = GlobalFree(*handle);
+            }
+        };
+        for (format, data) in &entries {
+            match alloc_global(data) {
+                Ok(handle) => handles.push((*format, handle)),
+                Err(e) => {
+                    free(&handles);
+                    return Err(e);
+                }
+            }
+        }
         let _guard = match open_clipboard_with_retry() {
-            Ok(g) => g,
+            Ok(guard) => guard,
             Err(e) => {
-                let _ = GlobalFree(h_mem);
+                free(&handles);
                 return Err(e);
             }
         };
         if let Err(e) = EmptyClipboard() {
-            let _ = GlobalFree(h_mem);
+            free(&handles);
             return Err(anyhow!("EmptyClipboard failed: {e}"));
         }
-        match SetClipboardData(CF_UNICODETEXT.0 as u32, HANDLE(h_mem.0)) {
-            Ok(_) => Ok(()),
-            Err(e) => {
-                let _ = GlobalFree(h_mem);
-                Err(anyhow!("SetClipboardData(CF_UNICODETEXT) failed: {e}"))
+        for (index, (format, handle)) in handles.iter().enumerate() {
+            // On success Windows owns the memory; the rest is still ours to free.
+            if let Err(e) = SetClipboardData(*format, HANDLE(handle.0)) {
+                free(&handles[index..]);
+                let _ = EmptyClipboard();
+                return Err(anyhow!("SetClipboardData({format}) failed: {e}"));
             }
         }
     }
+    Ok(())
 }
 
-/// Atomically writes both `CF_DIB` and `CF_UNICODETEXT` in one clipboard transaction.
-/// Pre-allocates both buffers before opening the clipboard and tracks OS ownership independently.
-pub fn write_dib_and_text_to_clipboard(dib_bytes: &[u8], text: &str) -> Result<()> {
-    let utf16_bytes = encode_utf16_nul(text);
-    unsafe {
-        let h_dib = alloc_global_bytes(dib_bytes)?;
-        let h_text = match alloc_global_bytes(&utf16_bytes) {
-            Ok(h) => h,
-            Err(e) => {
-                let _ = GlobalFree(h_dib);
-                return Err(e);
-            }
-        };
+pub fn write_dib_to_clipboard(dib: &Dib, allow_history: bool) -> Result<()> {
+    write_clipboard(Some(dib), None, allow_history)
+}
 
-        let _guard = match open_clipboard_with_retry() {
-            Ok(g) => g,
-            Err(e) => {
-                let _ = GlobalFree(h_dib);
-                let _ = GlobalFree(h_text);
-                return Err(e);
-            }
-        };
+pub fn write_text_to_clipboard(text: &str, allow_history: bool) -> Result<()> {
+    write_clipboard(None, Some(text), allow_history)
+}
 
-        if let Err(e) = EmptyClipboard() {
-            let _ = GlobalFree(h_dib);
-            let _ = GlobalFree(h_text);
-            return Err(anyhow!("EmptyClipboard failed: {e}"));
-        }
-
-        let dib_owned = SetClipboardData(CF_DIB.0 as u32, HANDLE(h_dib.0)).is_ok();
-        if !dib_owned {
-            let _ = GlobalFree(h_dib);
-            let _ = GlobalFree(h_text);
-            return Err(anyhow!("SetClipboardData(CF_DIB) failed"));
-        }
-
-        let text_owned = SetClipboardData(CF_UNICODETEXT.0 as u32, HANDLE(h_text.0)).is_ok();
-        if !text_owned {
-            let _ = GlobalFree(h_text);
-            return Err(anyhow!("SetClipboardData(CF_UNICODETEXT) failed"));
-        }
-        Ok(())
-    }
+pub fn write_dib_and_text_to_clipboard(dib: &Dib, text: &str, allow_history: bool) -> Result<()> {
+    write_clipboard(Some(dib), Some(text), allow_history)
 }
 
 /// Delivers both image and transcribed text:
@@ -428,24 +509,25 @@ pub fn write_dib_and_text_to_clipboard(dib_bytes: &[u8], text: &str) -> Result<(
 /// - Copy & Auto-Paste: pastes image first (`CF_DIB` + `Ctrl+V`), waits 350ms for Chromium/Electron
 ///   attachment, then pastes text (`CF_UNICODETEXT` + `Ctrl+V`). Falls back cleanly on UIPI block.
 pub fn deliver_image_and_text(
-    dib_bytes: &[u8],
+    dib: &Dib,
     text: &str,
     auto_paste: bool,
+    allow_history: bool,
 ) -> Result<(bool, Option<&'static str>)> {
     if !auto_paste {
-        write_dib_and_text_to_clipboard(dib_bytes, text)?;
+        write_dib_and_text_to_clipboard(dib, text, allow_history)?;
         return Ok((false, None));
     }
 
-    write_dib_to_clipboard(dib_bytes)?;
+    write_dib_to_clipboard(dib, allow_history)?;
     if let Err(err) = inject_ctrl_v_with_delay(DUAL_PASTE_SETTLE_DELAY) {
         tracing::warn!(error = %err, "Pass-1 image Ctrl+V failed; falling back to dual clipboard copy");
-        let _ = write_dib_and_text_to_clipboard(dib_bytes, text);
+        let _ = write_dib_and_text_to_clipboard(dib, text, allow_history);
         return Ok((false, Some("Auto-paste blocked — image & text copied")));
     }
 
     std::thread::sleep(INTER_PASTE_DELAY);
-    write_text_to_clipboard(text)?;
+    write_text_to_clipboard(text, allow_history)?;
     if let Err(err) = inject_ctrl_v_with_delay(DUAL_PASTE_SETTLE_DELAY) {
         tracing::warn!(error = %err, "Pass-2 text Ctrl+V failed; leaving text on clipboard");
         return Ok((true, Some("Image pasted — press Ctrl+V for text")));
@@ -543,7 +625,12 @@ mod tests {
     fn downscales_oversized_image_when_max_kb_budget_is_set() {
         let mut img: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::new(1600, 1200);
         for (x, y, px) in img.enumerate_pixels_mut() {
-            *px = Rgba([((x * 7) % 256) as u8, ((y * 13) % 256) as u8, ((x ^ y) % 256) as u8, 255]);
+            *px = Rgba([
+                ((x * 7) % 256) as u8,
+                ((y * 13) % 256) as u8,
+                ((x ^ y) % 256) as u8,
+                255,
+            ]);
         }
         let mut jpg_buf = Vec::new();
         DynamicImage::ImageRgba8(img)
@@ -563,13 +650,11 @@ mod tests {
 
     #[test]
     fn saves_unique_image_files_into_target_directory() {
-        let dir = std::env::temp_dir().join(format!(
-            "lanclip_save_test_{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("lanclip_save_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
 
-        let img: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_pixel(16, 16, Rgba([10, 20, 30, 255]));
+        let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
+            ImageBuffer::from_pixel(16, 16, Rgba([10, 20, 30, 255]));
         let dyn_img = DynamicImage::ImageRgba8(img);
         let mut jpg_buf = Vec::new();
         dyn_img
@@ -577,8 +662,10 @@ mod tests {
             .write_to(&mut Cursor::new(&mut jpg_buf), ImageFormat::Jpeg)
             .unwrap();
 
-        let p1 = save_validated_image_to_dir(&dir, &jpg_buf, ImageFormat::Jpeg, &dyn_img, false).unwrap();
-        let p2 = save_validated_image_to_dir(&dir, &jpg_buf, ImageFormat::Jpeg, &dyn_img, true).unwrap();
+        let p1 = save_validated_image_to_dir(&dir, &jpg_buf, ImageFormat::Jpeg, &dyn_img, false)
+            .unwrap();
+        let p2 =
+            save_validated_image_to_dir(&dir, &jpg_buf, ImageFormat::Jpeg, &dyn_img, true).unwrap();
         assert_ne!(p1, p2);
         assert!(p1.exists() && p2.exists());
         assert_eq!(p1.extension().and_then(|e| e.to_str()), Some("jpg"));
@@ -591,12 +678,142 @@ mod tests {
     fn encodes_utf16_nul_strips_embedded_nul_and_preserves_emoji() {
         let bytes = encode_utf16_nul("Hi\0😀");
         let units: Vec<u16> = bytes
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
             .collect();
         // 'H', 'i', surrogate pair for U+1F600, terminating 0
         assert_eq!(units, vec![0x0048, 0x0069, 0xD83D, 0xDE00, 0x0000]);
 
         assert_eq!(encode_utf16_nul(""), vec![0u8, 0u8]);
+    }
+
+    #[test]
+    fn privacy_formats_come_first_and_are_skipped_only_when_history_is_allowed() {
+        let dib = Dib::new(DynamicImage::new_rgb8(2, 2)).unwrap();
+        let private = clipboard_entries(Some(&dib), Some("note"), false).unwrap();
+        assert_eq!(private.len(), 5);
+        // Registered formats have ids from 0xC000 upwards.
+        assert!(private[..3]
+            .iter()
+            .all(|(id, data)| *id >= 0xC000
+                && matches!(data, ClipData::Bytes(b) if b[..] == [0u8; 4])));
+        assert_eq!(private[3].0, CF_DIB.0 as u32);
+        assert_eq!(private[4].0, CF_UNICODETEXT.0 as u32);
+
+        let shared = clipboard_entries(Some(&dib), None, true).unwrap();
+        assert_eq!(shared.len(), 1);
+        assert_eq!(shared[0].0, CF_DIB.0 as u32);
+    }
+
+    /// The conversion used before the direct RGB path, kept to prove the output is unchanged.
+    fn reference_dib(img: &DynamicImage) -> Vec<u8> {
+        let rgba = img.to_rgba8();
+        let (w, h) = (rgba.width() as usize, rgba.height() as usize);
+        let stride = (w * 3 + 3) & !3;
+        let mut out = vec![0u8; stride * h];
+        for (x, y, px) in rgba.enumerate_pixels() {
+            let a = px[3] as u16;
+            let mix = |c: u8| ((c as u16 * a + 255 * (255 - a)) / 255) as u8;
+            let at = (h - 1 - y as usize) * stride + x as usize * 3;
+            out[at..at + 3].copy_from_slice(&[mix(px[2]), mix(px[1]), mix(px[0])]);
+        }
+        out
+    }
+
+    #[test]
+    fn direct_conversion_matches_the_previous_output_byte_for_byte() {
+        // Widths 5 to 8 cover every row padding.
+        for width in 5..9 {
+            let rgb = DynamicImage::ImageRgb8(photo(width, 7));
+            let mut rgba = rgb.to_rgba8();
+            for (i, px) in rgba.pixels_mut().enumerate() {
+                px[3] = (i * 37 % 256) as u8;
+            }
+            for img in [
+                rgb.clone(),
+                DynamicImage::ImageLuma8(rgb.to_luma8()),
+                DynamicImage::ImageRgba8(rgba),
+            ] {
+                let dib = Dib::new(img.clone()).unwrap();
+                let mut out = vec![0xEE; dib.byte_len()];
+                dib.write_into(&mut out);
+                assert_eq!(out[40..], reference_dib(&img)[..], "width {width}");
+            }
+        }
+    }
+
+    #[test]
+    fn size_limit_is_met_without_shrinking_far_below_it() {
+        let mut jpg = Vec::new();
+        JpegEncoder::new_with_quality(&mut jpg, 90)
+            .encode_image(&photo(1600, 1200))
+            .unwrap();
+        let img = image::load_from_memory(&jpg).unwrap();
+        for kb in [60, 100, 150] {
+            let (sized, _) = apply_image_size_budget(img.clone(), jpg.len(), Some(kb));
+            let len = encode_jpeg_len(&sized, 65);
+            assert!(len <= kb as usize * 1024, "{kb} KB: {len}");
+            let at_limit = sized.width() == target_max_edge_for_kb(kb);
+            assert!(
+                at_limit || len > kb as usize * 1024 * 7 / 10,
+                "{kb} KB: {len}"
+            );
+        }
+    }
+    /// A photo-like picture: smooth areas with some fine detail.
+    fn photo(width: u32, height: u32) -> image::RgbImage {
+        let mut noise = 0x2545_F491u32;
+        ImageBuffer::from_fn(width, height, |x, y| {
+            noise ^= noise << 13;
+            noise ^= noise >> 17;
+            noise ^= noise << 5;
+            let grain = (noise % 24) as f32;
+            let wave = |a: f32, b: f32| {
+                ((a / 190.0).sin() * (b / 140.0).cos() * 100.0 + 116.0 + grain) as u8
+            };
+            image::Rgb([
+                wave(x as f32, y as f32),
+                wave(y as f32, x as f32),
+                wave((x + y) as f32, x as f32),
+            ])
+        })
+    }
+
+    /// `cargo test --release bench_image -- --ignored --nocapture`
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_image_pipeline() {
+        for (name, width, height) in [("12 MP", 4000, 3000), ("4096x4096", 4096, 4096)] {
+            let mut jpg = Vec::new();
+            JpegEncoder::new_with_quality(&mut jpg, 85)
+                .encode_image(&photo(width, height))
+                .unwrap();
+            for budget in [None, Some(1000), Some(100)] {
+                let mut runs: Vec<f64> = (0..7)
+                    .map(|_| {
+                        let started = std::time::Instant::now();
+                        let (dib, _) =
+                            decode_and_process_image(&jpg, ImageFormat::Jpeg, budget, false)
+                                .unwrap();
+                        // Writing into global memory is part of every delivery.
+                        let handle = unsafe { alloc_global(&ClipData::Image(&dib)).unwrap() };
+                        let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+                        unsafe {
+                            let _ = GlobalFree(handle);
+                        }
+                        elapsed
+                    })
+                    .collect();
+                runs.sort_by(f64::total_cmp);
+                println!(
+                    "BENCH {name} {} KB budget {budget:?}: median {:.0} ms, best {:.0} ms",
+                    jpg.len() / 1024,
+                    runs[3],
+                    runs[0]
+                );
+            }
+        }
     }
 }

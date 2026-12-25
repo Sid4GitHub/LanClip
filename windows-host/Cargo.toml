@@ -1,8 +1,12 @@
 [package]
 name = "lanclip-host"
-version = "0.1.0"
+version = "2.0.0"
 edition = "2021"
 description = "LanClip local-first post-quantum LAN image clipboard receiver for Windows"
+publish = false
+
+[lib]
+name = "lanclip_core"
 
 [dependencies]
 anyhow = "1"
@@ -13,6 +17,9 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync",
 axum = { version = "0.8", features = ["json"] }
 tower = { version = "0.5", features = ["util"] }
 http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["service", "tokio"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
@@ -20,6 +27,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 ml-kem = { version = "0.2.1", features = ["zeroize"] }
 x25519-dalek = { version = "2.0", features = ["static_secrets", "zeroize"] }
 hkdf = "0.12"
+hmac = "0.12"
 sha2 = "0.10"
 aes-gcm = "0.10"
 rand = "0.8"
@@ -46,13 +54,17 @@ windows = { version = "0.58", features = [
     "Win32_Graphics_Gdi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
+    "Win32_NetworkManagement_Dns",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinSock",
+    "Win32_Security",
     "Win32_Security_Cryptography",
+    "Win32_System_Threading",
     "Win32_System_Com",
     "Win32_System_LibraryLoader",
     "Win32_System_Ole",
+    "Win32_System_Power",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_UI_Controls",
@@ -60,5 +72,4 @@ windows = { version = "0.58", features = [
 ] }
 
 [dev-dependencies]
-http-body-util = "0.1"
 tower = { version = "0.5", features = ["util"] }

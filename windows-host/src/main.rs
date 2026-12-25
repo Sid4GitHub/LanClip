@@ -1,41 +1,29 @@
 #![windows_subsystem = "windows"]
 
-mod audio;
-mod clipboard;
-mod crypto;
-mod error;
-mod groq_client;
-mod network;
-mod notify;
-mod persistence;
-mod qr_window;
-mod security;
-mod server;
-mod size_slider_window;
-mod state;
-mod tray;
-
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::net::SocketAddr;
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use tokio::net::TcpListener;
 use tokio::sync::{mpsc, RwLock};
 use tracing_subscriber::fmt::writer::MakeWriter;
 use tracing_subscriber::EnvFilter;
 use windows::core::PCWSTR;
 use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
 
-use crate::network::{select_lan_adapter, WindowsMacResolver};
-use crate::persistence::{app_data_dir, load_prefs, load_session};
-use crate::security::RateLimiter;
-use crate::server::build_router;
-use crate::state::{AppState, OperatingMode, PairingState, UiCommand, DEFAULT_PORT};
-use crate::tray::{create_wake_window, post_wake, run_tray_loop};
+use lanclip_core::network::{select_lan_adapter, WindowsMacResolver};
+use lanclip_core::persistence::{app_data_dir, load_prefs, DpapiSessionBackend, OutdatedSession};
+use lanclip_core::security::RateLimiter;
+use lanclip_core::server::{build_router, expire_pending};
+use lanclip_core::session_store::SessionStore;
+use lanclip_core::state::{
+    AppState, OperatingMode, PairingState, ServerStatus, UiCommand, DEFAULT_PORT, PENDING_TTL,
+};
+use lanclip_core::supervisor::{install_panic_hook, supervise, RESTART_BACKOFF};
+use lanclip_core::tray::{create_wake_window, notify_running_instance, post_wake, run_tray_loop};
 
 const MAX_LOG_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const UI_CHANNEL_CAPACITY: usize = 64;
@@ -170,37 +158,51 @@ fn main() {
 }
 
 fn run_app() -> Result<()> {
+    // Taken before logging and session load, so a second copy never touches shared files.
+    let _instance = match lanclip_core::single_instance::acquire(
+        &lanclip_core::single_instance::mutex_name(),
+    ) {
+        Ok(Some(guard)) => Some(guard),
+        Ok(None) => {
+            notify_running_instance();
+            return Ok(());
+        }
+        // A broken guard should not stop LanClip from starting.
+        Err(_) => None,
+    };
     let _ = init_logging();
+    install_panic_hook();
     tracing::info!("Starting LanClip Windows host");
 
-    let adapter = select_lan_adapter().context("Failed to locate active private LAN adapter")?;
-    tracing::info!(
-        adapter = %adapter.friendly_name,
-        description = %adapter.description,
-        ip = %adapter.ip,
-        prefix_len = adapter.prefix_len,
-        netmask = %adapter.netmask,
-        metric = adapter.metric,
-        "Selected LAN adapter"
-    );
-
     let prefs = load_prefs();
-    let persisted_session = match load_session() {
+    let sessions = Arc::new(SessionStore::new(Arc::new(DpapiSessionBackend)));
+    let mut needs_repair = false;
+    let persisted_session = match sessions.load() {
         Ok(sess) => sess,
+        Err(err) if err.is::<OutdatedSession>() => {
+            tracing::info!("Removing a pairing made by an older LanClip protocol");
+            needs_repair = true;
+            if let Err(err) =
+                sessions.delete_blocking(sessions.next_generation(), Duration::from_secs(5))
+            {
+                tracing::error!(error = %err, "Failed to remove the outdated pairing");
+            }
+            None
+        }
         Err(err) => {
             tracing::warn!(error = %err, "Failed to decrypt persisted session; starting unpaired");
             None
         }
     };
-
     let desired_port = persisted_session
         .as_ref()
         .map(|s| s.port)
         .unwrap_or(DEFAULT_PORT);
 
-    let pairing = match persisted_session {
-        Some(sess) => PairingState::Paired(sess),
-        None => PairingState::Unpaired,
+    let pairing = PairingState::from_saved(persisted_session);
+    let pending_sid = match &pairing {
+        PairingState::Pending(p) => Some(p.session.sid),
+        _ => None,
     };
 
     let wake_hwnd = create_wake_window()?;
@@ -213,22 +215,6 @@ fn run_app() -> Result<()> {
         .thread_name("lanclip-net")
         .build()?;
 
-    let (bound_addr, listener) = rt.block_on(async {
-        let primary = SocketAddr::new(adapter.ip.into(), desired_port);
-        match TcpListener::bind(primary).await {
-            Ok(l) => Ok((l.local_addr()?, l)),
-            Err(err) if matches!(pairing, PairingState::Unpaired) => {
-                tracing::warn!(port = desired_port, error = %err, "Default port occupied; falling back to OS-assigned port");
-                let fallback = SocketAddr::new(adapter.ip.into(), 0);
-                let l = TcpListener::bind(fallback).await?;
-                Ok((l.local_addr()?, l))
-            }
-            Err(err) => Err(anyhow::anyhow!("Failed to bind persisted port {desired_port}: {err}")),
-        }
-    })?;
-
-    tracing::info!(addr = %bound_addr, "HTTP server bound strictly to LAN IPv4");
-
     let shared_state = Arc::new(RwLock::new(AppState {
         mode: OperatingMode::CopyOnly, // Always safe default on every startup
         pairing,
@@ -237,12 +223,16 @@ fn run_app() -> Result<()> {
         save_to_documents: prefs.save_to_documents,
         audio_enabled: prefs.audio_enabled,
         audio_write_enabled: prefs.audio_write_enabled,
+        allow_clipboard_history: prefs.allow_clipboard_history,
         host_name: computer_name(),
-        bound_ip: adapter.ip,
-        netmask: adapter.netmask,
-        bound_port: bound_addr.port(),
+        // Set once a LAN connection is found.
+        bound_ip: Ipv4Addr::UNSPECIFIED,
+        netmask: Ipv4Addr::BROADCAST,
+        bound_port: desired_port,
+        server: ServerStatus::WaitingForNetwork,
         ui_tx: Some(proxy_tx),
         mac_resolver: Arc::new(WindowsMacResolver),
+        unrecognized_mac: None,
     }));
 
     // Forward UI commands via bounded queue and wake the Win32 GetMessageW loop immediately.
@@ -253,25 +243,54 @@ fn run_app() -> Result<()> {
         }
     });
 
+    if needs_repair {
+        shared_state.blocking_read().notify_security_warning(
+            "Pair Your Phone Again",
+            "LanClip has a new, safer protocol. Update the phone app, then choose Show Pairing QR and scan it once.",
+        );
+    }
+
+    // A restart gives an unconfirmed pairing a fresh time limit.
+    if let Some(sid) = pending_sid {
+        rt.spawn(expire_pending(
+            shared_state.clone(),
+            sessions.clone(),
+            sid,
+            PENDING_TTL,
+        ));
+    }
+
     let server_state = shared_state.clone();
     let rate_limiter = Arc::new(RateLimiter::default());
     let server_rate_limiter = rate_limiter.clone();
+    let server_sessions = sessions.clone();
+    lanclip_core::net_service::watch_for_changes();
     rt.spawn(async move {
-        let router = build_router(server_state, server_rate_limiter);
-        if let Err(err) = axum::serve(
-            listener,
-            router.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await
-        {
-            tracing::error!(error = %err, "Axum server exited with error");
-        }
-    });
+        let router = build_router(server_state.clone(), server_rate_limiter, server_sessions);
+        let start = || {
+            lanclip_core::net_service::run(server_state.clone(), router.clone(), select_lan_adapter)
+        };
+        supervise(start, &RESTART_BACKOFF).await;
 
+        let mut st = server_state.write().await;
+        st.server = ServerStatus::Stopped;
+        st.send_ui(UiCommand::RefreshTrayStatus);
+        st.notify_security_warning(
+            "LanClip Server Stopped",
+            "LanClip can no longer receive from your phone. Exit and start LanClip again.",
+        );
+    });
     // Run blocking Win32 tray + GDI QR loop on main thread.
-    let res = run_tray_loop(shared_state, ui_rx, wake_hwnd, rate_limiter);
+    let res = run_tray_loop(
+        shared_state,
+        ui_rx,
+        wake_hwnd,
+        rate_limiter,
+        sessions.clone(),
+    );
 
     rt.shutdown_timeout(Duration::from_secs(2));
+    sessions.flush_blocking(Duration::from_secs(2));
     res
 }
 

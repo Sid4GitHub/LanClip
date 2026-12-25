@@ -11,6 +11,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.PowerManager
 import android.os.SystemClock
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -20,6 +21,7 @@ import androidx.activity.viewModels
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -203,6 +205,15 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
+            val blockScreenshots = uiState.shouldBlockScreenshots
+            LaunchedEffect(blockScreenshots) {
+                if (blockScreenshots) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                } else {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                }
+            }
+
             MaterialTheme(colorScheme = darkColorScheme()) {
                 LanClipScreen(
                     uiState = uiState,
@@ -221,6 +232,7 @@ class MainActivity : ComponentActivity() {
                     onToggleAudioEnabled = viewModel::setAudioEnabled,
                     onToggleCropCamera = viewModel::setCropAfterCameraCapture,
                     onToggleCropGallery = viewModel::setCropAfterGalleryShare,
+                    onToggleHideFromScreenshots = viewModel::setHideFromScreenshots,
                     onStartRecording = launchStartRecording,
                     onStopRecording = viewModel::stopAudioRecording,
                     onDiscardRecording = viewModel::discardAudioRecording,
@@ -248,7 +260,7 @@ class MainActivity : ComponentActivity() {
                 this,
                 screenLockReceiver,
                 filter,
-                ContextCompat.RECEIVER_EXPORTED,
+                ContextCompat.RECEIVER_NOT_EXPORTED,
             )
             isUnlockReceiverRegistered = true
         }

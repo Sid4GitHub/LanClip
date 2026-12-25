@@ -11,25 +11,31 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, PostMessageW, PostQuitMessage,
-    RegisterClassW, TranslateMessage, HWND_MESSAGE, MSG, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
-    WM_KEYDOWN, WNDCLASSW,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowExW, GetMessageW, PostMessageW,
+    PostQuitMessage, RegisterClassW, TranslateMessage, HWND_MESSAGE, MSG, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_APP, WM_KEYDOWN, WNDCLASSW,
 };
 
+use crate::clipboard::write_text_to_clipboard;
 use crate::crypto::{build_qr_payload, generate_ephemeral_pairing, PAIRING_TTL_SECS};
 use crate::groq_client::is_groq_key_configured;
 use crate::notify::{init_notifications, show_toast};
-use crate::persistence::{delete_session, save_prefs};
+use crate::persistence::{app_data_dir, save_prefs};
 use crate::qr_window::{close_qr_popup, show_qr_popup};
 use crate::security::RateLimiter;
+use crate::server::{trust_new_address, unpair_device};
+use crate::session_store::SessionStore;
 use crate::size_slider_window::{
     bring_size_slider_to_front, close_size_slider_popup, show_size_slider_popup,
 };
-use crate::state::{format_image_kb, OperatingMode, PairingState, SharedState, UiCommand};
+use crate::state::{
+    format_image_kb, OperatingMode, PairingState, ServerStatus, SharedState, UiCommand,
+};
 
 const WM_APP_UI_WAKE: u32 = WM_APP + 1;
 const WM_APP_MENU_WAKE: u32 = WM_APP + 2;
 const WM_APP_TRAY_WAKE: u32 = WM_APP + 3;
+const WM_APP_ALREADY_RUNNING: u32 = WM_APP + 4;
 
 const EMBEDDED_TRAY_PNG: &[u8] = include_bytes!("../assets/lanclip_tray.png");
 
@@ -86,11 +92,21 @@ pub fn post_wake(hwnd: HWND) {
     }
 }
 
+/// Asks the copy that is already running to tell the user where it is.
+pub fn notify_running_instance() {
+    unsafe {
+        if let Ok(hwnd) = FindWindowExW(HWND_MESSAGE, None, w!("LanClipWakeWindow"), None) {
+            let _ = PostMessageW(hwnd, WM_APP_ALREADY_RUNNING, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
 pub fn run_tray_loop(
     state: SharedState,
     mut ui_rx: mpsc::Receiver<UiCommand>,
     wake_hwnd: HWND,
     rate_limiter: Arc<RateLimiter>,
+    sessions: Arc<SessionStore>,
 ) -> Result<()> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -131,6 +147,12 @@ pub fn run_tray_loop(
         initial_save_docs,
         None,
     );
+    let toggle_history = CheckMenuItem::new(
+        "Allow Clipboard History",
+        true,
+        state.blocking_read().allow_clipboard_history,
+        None,
+    );
     let toggle_audio = CheckMenuItem::new(
         "Enable Audio Transcription (Groq)",
         true,
@@ -143,9 +165,13 @@ pub fn run_tray_loop(
         initial_audio_write_enabled,
         None,
     );
-    let toggle_notif = CheckMenuItem::new("Enable Notifications", true, initial_notif_enabled, None);
+    let toggle_notif =
+        CheckMenuItem::new("Enable Notifications", true, initial_notif_enabled, None);
     let show_qr = MenuItem::new("Show Pairing QR", true, None);
+    let trust_address = MenuItem::new("Trust Phone's New Address", false, None);
     let unpair = MenuItem::new("Unpair Device", true, None);
+    let open_logs = MenuItem::new("Open Log Folder", true, None);
+    let copy_diagnostics = MenuItem::new("Copy Diagnostics", true, None);
     let exit_item = MenuItem::new("Exit", true, None);
 
     menu.append(&mode_copy)?;
@@ -154,6 +180,7 @@ pub fn run_tray_loop(
     menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&size_item)?;
     menu.append(&toggle_save_docs)?;
+    menu.append(&toggle_history)?;
     menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&toggle_audio)?;
     menu.append(&toggle_audio_write)?;
@@ -161,7 +188,11 @@ pub fn run_tray_loop(
     menu.append(&toggle_notif)?;
     menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&show_qr)?;
+    menu.append(&trust_address)?;
     menu.append(&unpair)?;
+    menu.append(&PredefinedMenuItem::separator())?;
+    menu.append(&open_logs)?;
+    menu.append(&copy_diagnostics)?;
     menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&exit_item)?;
 
@@ -170,11 +201,15 @@ pub fn run_tray_loop(
     let id_disabled: MenuId = mode_disabled.id().clone();
     let id_size: MenuId = size_item.id().clone();
     let id_save_docs: MenuId = toggle_save_docs.id().clone();
+    let id_history: MenuId = toggle_history.id().clone();
     let id_audio: MenuId = toggle_audio.id().clone();
     let id_audio_write: MenuId = toggle_audio_write.id().clone();
     let id_notif: MenuId = toggle_notif.id().clone();
     let id_qr: MenuId = show_qr.id().clone();
+    let id_trust: MenuId = trust_address.id().clone();
     let id_unpair: MenuId = unpair.id().clone();
+    let id_logs: MenuId = open_logs.id().clone();
+    let id_diagnostics: MenuId = copy_diagnostics.id().clone();
     let id_exit: MenuId = exit_item.id().clone();
 
     let icon = build_embedded_icon()?;
@@ -195,13 +230,23 @@ pub fn run_tray_loop(
     MenuEvent::set_event_handler(Some(move |event| {
         let _ = menu_tx.send(event);
         unsafe {
-            let _ = PostMessageW(HWND(wake_raw as *mut _), WM_APP_MENU_WAKE, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(
+                HWND(wake_raw as *mut _),
+                WM_APP_MENU_WAKE,
+                WPARAM(0),
+                LPARAM(0),
+            );
         }
     }));
     TrayIconEvent::set_event_handler(Some(move |event| {
         let _ = tray_tx.send(event);
         unsafe {
-            let _ = PostMessageW(HWND(wake_raw as *mut _), WM_APP_TRAY_WAKE, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(
+                HWND(wake_raw as *mut _),
+                WM_APP_TRAY_WAKE,
+                WPARAM(0),
+                LPARAM(0),
+            );
         }
     }));
 
@@ -221,30 +266,10 @@ pub fn run_tray_loop(
         }
     };
 
-    let apply_tooltip = |icon_ref: &tray_icon::TrayIcon, st: &crate::state::AppState| {
-        let mode_str = match st.mode {
-            OperatingMode::CopyOnly => "Copy Only",
-            OperatingMode::CopyAndAutoPaste => "Copy & Auto-Paste",
-            OperatingMode::Disabled => "Disabled",
-        };
-        let pair_str = match &st.pairing {
-            PairingState::Paired(s) => format!("Paired: {}", s.client_name),
-            PairingState::PairingOpen(_) => "Pairing Open".into(),
-            PairingState::Unpaired => "Unpaired".into(),
-        };
-        let audio_str = if !st.audio_enabled {
-            "Off"
-        } else if st.audio_write_enabled {
-            "On+Write"
-        } else {
-            "On"
-        };
-        let size_str = format_image_kb(st.max_image_kb);
-        let _ = icon_ref.set_tooltip(Some(format!(
-            "LanClip — {mode_str} ({pair_str}, Size: {size_str}, Audio: {audio_str})"
-        )));
+    let update_tooltip = |st: &crate::state::AppState| {
+        let _ = tray_icon.set_tooltip(Some(st.tooltip()));
+        trust_address.set_enabled(st.unrecognized_mac.is_some());
     };
-    let update_tooltip = |st: &crate::state::AppState| apply_tooltip(&tray_icon, st);
     {
         let st = state.blocking_read();
         update_tooltip(&st);
@@ -268,27 +293,8 @@ pub fn run_tray_loop(
             let (prefs, menu_label) = {
                 let mut st = state_for_change.blocking_write();
                 st.max_image_kb = new_kb;
-                let mode_str = match st.mode {
-                    OperatingMode::CopyOnly => "Copy Only",
-                    OperatingMode::CopyAndAutoPaste => "Copy & Auto-Paste",
-                    OperatingMode::Disabled => "Disabled",
-                };
-                let pair_str = match &st.pairing {
-                    PairingState::Paired(s) => format!("Paired: {}", s.client_name),
-                    PairingState::PairingOpen(_) => "Pairing Open".into(),
-                    PairingState::Unpaired => "Unpaired".into(),
-                };
-                let audio_str = if !st.audio_enabled {
-                    "Off"
-                } else if st.audio_write_enabled {
-                    "On+Write"
-                } else {
-                    "On"
-                };
+                let _ = tray_for_change.set_tooltip(Some(st.tooltip()));
                 let size_str = format_image_kb(new_kb);
-                let _ = tray_for_change.set_tooltip(Some(format!(
-                    "LanClip — {mode_str} ({pair_str}, Size: {size_str}, Audio: {audio_str})"
-                )));
                 (st.prefs(), format!("Image Size: {size_str}..."))
             };
             size_item_ref.set_text(menu_label);
@@ -321,6 +327,13 @@ pub fn run_tray_loop(
             }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
+            if msg.message == WM_APP_ALREADY_RUNNING {
+                show_toast(
+                    "LanClip Is Already Running",
+                    "Use the LanClip icon in the notification area.",
+                    false,
+                );
+            }
 
             // Drain async UI commands from tokio server/security handlers
             while let Ok(cmd) = ui_rx.try_recv() {
@@ -375,6 +388,14 @@ pub fn run_tray_loop(
                         st.prefs()
                     };
                     let _ = save_prefs(&prefs);
+                } else if event.id == id_history {
+                    let enabled = toggle_history.is_checked();
+                    let prefs = {
+                        let mut st = state.blocking_write();
+                        st.allow_clipboard_history = enabled;
+                        st.prefs()
+                    };
+                    let _ = save_prefs(&prefs);
                 } else if event.id == id_audio {
                     let enabled = toggle_audio.is_checked();
                     toggle_audio_write.set_enabled(enabled);
@@ -410,7 +431,22 @@ pub fn run_tray_loop(
                     };
                     let _ = save_prefs(&prefs);
                 } else if event.id == id_qr {
+                    let is_pending =
+                        matches!(state.blocking_read().pairing, PairingState::Pending(_));
+                    if is_pending {
+                        if let Err(err) = unpair_device(&state, &sessions) {
+                            tracing::error!(error = %err, "Failed to remove unconfirmed pairing");
+                        }
+                    }
                     let mut st = state.blocking_write();
+                    if st.server != ServerStatus::Running {
+                        show_toast(
+                            "LanClip Is Not Connected",
+                            "Connect this PC to your private Wi-Fi or LAN, then open the QR code again.",
+                            false,
+                        );
+                        continue;
+                    }
                     match &st.pairing {
                         PairingState::Paired(existing) => {
                             let name = existing.client_name.clone();
@@ -420,9 +456,13 @@ pub fn run_tray_loop(
                                 false,
                             );
                         }
-                        PairingState::PairingOpen(_) => {
+                        PairingState::PairingOpen(_) | PairingState::Pending(_) => {
                             // Keep existing popup if already open
-                            show_toast("Pairing Already Open", "Scan the displayed QR code with LanClip.", false);
+                            show_toast(
+                                "Pairing Already Open",
+                                "Scan the displayed QR code with LanClip.",
+                                false,
+                            );
                         }
                         PairingState::Unpaired => {
                             // Clear prior pre-auth rate limit entries when user explicitly opens QR pairing.
@@ -458,7 +498,7 @@ pub fn run_tray_loop(
                                         ) {
                                             Ok(hwnd) => {
                                                 *qr_hwnd.borrow_mut() = Some(hwnd);
-                                                tracing::info!(addr = %format!("{ip_str}:{port}"), "Opened pairing QR window");
+                                                tracing::info!(port, "Opened pairing QR window");
                                             }
                                             Err(err) => {
                                                 tracing::error!(error = %err, "Failed to open QR popup window");
@@ -468,21 +508,57 @@ pub fn run_tray_loop(
                                             }
                                         }
                                     }
-                                    Err(e) => tracing::error!(error = %e, "Failed to serialize QR JSON"),
+                                    Err(e) => {
+                                        tracing::error!(error = %e, "Failed to serialize QR JSON")
+                                    }
                                 },
-                                Err(e) => tracing::error!(error = %e, "Failed to generate pairing keys"),
+                                Err(e) => {
+                                    tracing::error!(error = %e, "Failed to generate pairing keys")
+                                }
                             }
                         }
                     }
+                } else if event.id == id_trust {
+                    trust_new_address(&state, &sessions);
+                    update_tooltip(&state.blocking_read());
                 } else if event.id == id_unpair {
                     close_active_qr(&qr_hwnd);
-                    let mut st = state.blocking_write();
-                    st.pairing = PairingState::Unpaired;
-                    if let Err(err) = delete_session() {
-                        tracing::error!(error = %err, "Failed to remove session.bin");
-                    }
+                    let removed = unpair_device(&state, &sessions);
+                    let st = state.blocking_read();
                     update_tooltip(&st);
-                    st.notify_info("LanClip Unpaired", "Paired device session wiped. Ready for a new QR pairing.");
+                    match removed {
+                        Ok(()) => st.notify_info(
+                            "LanClip Unpaired",
+                            "Paired device session wiped. Ready for a new QR pairing.",
+                        ),
+                        Err(err) => {
+                            tracing::error!(error = %err, "Failed to remove session.bin");
+                            st.notify_security_warning(
+                                "LanClip Unpair Incomplete",
+                                "The saved session could not be deleted and may return after a restart. Click Unpair Device again.",
+                            );
+                        }
+                    }
+                } else if event.id == id_logs {
+                    let opened = app_data_dir().and_then(|dir| {
+                        std::process::Command::new("explorer.exe")
+                            .arg(dir)
+                            .spawn()?;
+                        Ok(())
+                    });
+                    if let Err(err) = opened {
+                        tracing::error!(error = %err, "Failed to open the log folder");
+                    }
+                } else if event.id == id_diagnostics {
+                    let text = state.blocking_read().diagnostics();
+                    match write_text_to_clipboard(&text, true) {
+                        Ok(()) => show_toast(
+                            "Diagnostics Copied",
+                            "Paste them into a bug report. They hold no names, keys or content.",
+                            false,
+                        ),
+                        Err(err) => tracing::error!(error = %err, "Failed to copy diagnostics"),
+                    }
                 } else if event.id == id_exit {
                     close_active_slider(&slider_hwnd);
                     close_active_qr(&qr_hwnd);

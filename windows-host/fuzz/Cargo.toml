@@ -1,0 +1,36 @@
+# Run with a nightly toolchain: cargo +nightly fuzz run frame_header
+[package]
+name = "lanclip-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+lanclip-host = { path = ".." }
+
+[workspace]
+
+[[bin]]
+name = "frame_header"
+path = "fuzz_targets/frame_header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "media_envelope"
+path = "fuzz_targets/media_envelope.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wav"
+path = "fuzz_targets/wav.rs"
+test = false
+doc = false
+bench = false

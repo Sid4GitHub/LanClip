@@ -10,7 +10,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
 use crate::error::AppError;
-use crate::network::same_subnet;
+use crate::network::{redact_ip, same_subnet};
 use crate::state::SharedState;
 
 pub const CLIENT_HEADER_NAME: &str = "x-lanclip-client";
@@ -112,10 +112,7 @@ impl RateLimiter {
 
     pub fn allow_security_toast(&self) -> bool {
         let now = Instant::now();
-        let mut last = self
-            .last_toast_at
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut last = self.last_toast_at.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(prev) = *last {
             if now.duration_since(prev) < SECURITY_TOAST_COOLDOWN {
                 return false;
@@ -152,7 +149,7 @@ pub async fn security_middleware(
 ) -> Response {
     // 1. Block browser-originated requests & missing custom app header (anti-CSRF / DNS rebinding).
     if has_forbidden_browser_headers(req.headers()) || !has_valid_client_header(req.headers()) {
-        tracing::warn!(peer = %peer, "Rejected request with forbidden browser header or missing X-LanClip-Client");
+        tracing::warn!(peer = %redact_ip(peer.ip()), "Rejected request with forbidden browser header or missing X-LanClip-Client");
         if sec.rate_limiter.allow_security_toast() {
             let app = sec.app.read().await;
             app.notify_info(
@@ -171,7 +168,7 @@ pub async fn security_middleware(
     match peer.ip() {
         IpAddr::V4(peer_v4) if same_subnet(peer_v4, bound_ip, netmask) => {}
         _ => {
-            tracing::warn!(peer = %peer, "Rejected off-subnet peer IP");
+            tracing::warn!(peer = %redact_ip(peer.ip()), "Rejected off-subnet peer IP");
             if sec.rate_limiter.allow_security_toast() {
                 let app = sec.app.read().await;
                 app.notify_security_warning(
@@ -185,7 +182,7 @@ pub async fn security_middleware(
 
     // 3. Pre-auth rate limit check.
     if sec.rate_limiter.is_limited(peer.ip()) {
-        tracing::warn!(peer = %peer, "Rate limited peer IP");
+        tracing::warn!(peer = %redact_ip(peer.ip()), "Rate limited peer IP");
         if sec.rate_limiter.allow_security_toast() {
             let app = sec.app.read().await;
             app.notify_info(

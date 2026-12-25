@@ -51,6 +51,13 @@ sealed class AudioRecordOutcome {
     data object Cancelled : AudioRecordOutcome()
 }
 
+interface VoiceRecorder {
+    val amplitude: StateFlow<Float>
+    val elapsedMs: StateFlow<Long>
+    suspend fun recordUntilStopped(context: Context): AudioRecordOutcome
+    fun requestStop()
+}
+
 /**
  * Fixed-chunk PCM accumulator that avoids dynamic array doubling copies (such as
  * `ByteArrayOutputStream`) so every single captured audio byte can be explicitly zeroed.
@@ -190,22 +197,22 @@ object MediaBundleEncoder {
  * Writes zero files to disk, explicitly wipes all PCM scratch chunks in `finally`,
  * and stops gracefully on cancellation, permission loss, read errors, or OS mic preemption.
  */
-class AudioPayloadRecorder {
+class AudioPayloadRecorder : VoiceRecorder {
     private val _amplitude = MutableStateFlow(0f)
-    val amplitude: StateFlow<Float> = _amplitude.asStateFlow()
+    override val amplitude: StateFlow<Float> = _amplitude.asStateFlow()
 
     private val _elapsedMs = MutableStateFlow(0L)
-    val elapsedMs: StateFlow<Long> = _elapsedMs.asStateFlow()
+    override val elapsedMs: StateFlow<Long> = _elapsedMs.asStateFlow()
 
     @Volatile
     private var stopRequested = false
 
-    fun requestStop() {
+    override fun requestStop() {
         stopRequested = true
     }
 
     @SuppressLint("MissingPermission")
-    suspend fun recordUntilStopped(context: Context): AudioRecordOutcome = withContext(Dispatchers.IO) {
+    override suspend fun recordUntilStopped(context: Context): AudioRecordOutcome = withContext(Dispatchers.IO) {
         if (
             ContextCompat.checkSelfPermission(context, android.Manifest.permission.RECORD_AUDIO) !=
             PackageManager.PERMISSION_GRANTED

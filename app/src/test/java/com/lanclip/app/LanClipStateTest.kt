@@ -6,6 +6,7 @@ import com.lanclip.app.ui.CameraMode
 import com.lanclip.app.ui.ConnectionStatus
 import com.lanclip.app.ui.CropSource
 import com.lanclip.app.ui.LanClipStateTransitions
+import com.lanclip.app.ui.PendingCropState
 import com.lanclip.app.ui.LanClipUiState
 import com.lanclip.app.ui.computeThreeByFourFramePx
 import com.lanclip.app.ui.isThreeByFourViewport
@@ -123,7 +124,7 @@ class LanClipStateTest {
         assertTrue(
             LanClipStateTransitions.shouldClearPendingCrop(
                 cropSourceForReturn = null,
-                sendResult = ImageSendResult.SessionExpired,
+                sendResult = ImageSendResult.Unverified,
             ),
         )
         assertTrue(
@@ -430,5 +431,60 @@ class LanClipStateTest {
             cropSourceForReturn = CropSource.AUDIO_ONLY,
         )
         assertEquals("Audio transcription is disabled on PC", audioDisabled.feedbackMessage)
+    }
+
+    @Test
+    fun pairingIsReportedOnlyAfterThePcAnswersTheConfirmingPing() {
+        val pairing = LanClipUiState(status = ConnectionStatus.Pairing("PC"))
+
+        val ok = LanClipStateTransitions.applyPairingConfirmation(
+            pairing, "PC", ConnectionStatus.Connected("PC", "copy_only"),
+        )
+        assertEquals(1L, ok.pairedSuccessTick)
+        assertEquals("Paired with PC — tap Capture to begin", ok.feedbackMessage)
+
+        val silent = LanClipStateTransitions.applyPairingConfirmation(
+            pairing, "PC", ConnectionStatus.Unreachable("PC", "Timeout"),
+        )
+        assertEquals(0L, silent.pairedSuccessTick)
+        assertEquals(ConnectionStatus.Unreachable("PC", "Timeout"), silent.status)
+
+        val expired = LanClipStateTransitions.applyPairingConfirmation(
+            pairing, "PC", ConnectionStatus.SessionExpired("PC"),
+        )
+        assertEquals(0L, expired.pairedSuccessTick)
+        assertEquals("Pairing failed — scan the QR code again", expired.feedbackMessage)
+    }
+
+    @Test
+    fun handshakeRetriesOnceOnlyAfterNetworkFailure() = kotlinx.coroutines.runBlocking {
+        var calls = 0
+        val answer = com.lanclip.app.network.retryOnceOnIoFailure {
+            calls++
+            if (calls == 1) throw java.io.IOException("answer lost")
+            "ok"
+        }
+        assertEquals("ok", answer)
+        assertEquals(2, calls)
+
+        calls = 0
+        val failure = runCatching {
+            com.lanclip.app.network.retryOnceOnIoFailure<Unit> {
+                calls++
+                throw IllegalStateException("not a network failure")
+            }
+        }
+        assertEquals(true, failure.isFailure)
+        assertEquals(1, calls)
+    }
+
+    @Test
+    fun screenshotsAreBlockedOnlyOnCaptureScreensWhenEnabled() {
+        val on = LanClipUiState(hideFromScreenshots = true)
+        assertEquals(false, on.shouldBlockScreenshots)
+        assertEquals(true, on.copy(cameraMode = CameraMode.CAPTURE).shouldBlockScreenshots)
+        val review = PendingCropState(id = 1L, bitmap = null, source = CropSource.AUDIO_ONLY)
+        assertEquals(true, on.copy(pendingCrop = review).shouldBlockScreenshots)
+        assertEquals(false, LanClipUiState(cameraMode = CameraMode.CAPTURE).shouldBlockScreenshots)
     }
 }

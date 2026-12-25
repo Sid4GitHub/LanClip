@@ -1,0 +1,15 @@
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /windows-host
+    schedule:
+      interval: weekly
+  # A Gradle update also needs new checksums; see docs/VERIFICATION.md, section 2.3.
+  - package-ecosystem: gradle
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly

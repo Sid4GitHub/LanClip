@@ -109,6 +109,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.Observer
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.lanclip.app.camera.BrushStroke
@@ -150,6 +151,7 @@ fun LanClipScreen(
     onToggleAudioEnabled: (Boolean) -> Unit = {},
     onToggleCropCamera: (Boolean) -> Unit,
     onToggleCropGallery: (Boolean) -> Unit,
+    onToggleHideFromScreenshots: (Boolean) -> Unit,
     onStartRecording: () -> Unit = {},
     onStopRecording: () -> Unit = {},
     onDiscardRecording: () -> Unit = {},
@@ -213,6 +215,7 @@ fun LanClipScreen(
             onToggleAudioEnabled = onToggleAudioEnabled,
             onToggleCropCamera = onToggleCropCamera,
             onToggleCropGallery = onToggleCropGallery,
+            onToggleHideFromScreenshots = onToggleHideFromScreenshots,
             onRefreshStatus = onRefreshStatus,
             onUnpair = onUnpair,
         )
@@ -247,6 +250,7 @@ private fun StandbyHomeContent(
     onToggleAudioEnabled: (Boolean) -> Unit,
     onToggleCropCamera: (Boolean) -> Unit,
     onToggleCropGallery: (Boolean) -> Unit,
+    onToggleHideFromScreenshots: (Boolean) -> Unit,
     onRefreshStatus: () -> Unit,
     onUnpair: () -> Unit,
 ) {
@@ -394,7 +398,7 @@ private fun StandbyHomeContent(
 
                 val headline = when (status) {
                     is ConnectionStatus.Connected -> "Ready to Capture"
-                    is ConnectionStatus.SessionExpired -> "Session Expired"
+                    is ConnectionStatus.SessionExpired -> "Could Not Verify PC"
                     is ConnectionStatus.Unreachable -> if (status.reason == "DISABLED") {
                         "Host Disabled on PC"
                     } else {
@@ -436,7 +440,7 @@ private fun StandbyHomeContent(
                         "PC: $modeLabel • Max: $sizeLabel\nPC Audio: $pcAudioLabel • Mode: $activeModes"
                     }
                     is ConnectionStatus.SessionExpired -> {
-                        "Unpaired on ${status.host} or session invalidated. Scan QR to re-pair."
+                        "An answer came back, but not provably from ${status.host}. Retry, or scan the QR code if you unpaired it."
                     }
                     is ConnectionStatus.Unreachable -> if (status.reason == "DISABLED") {
                         "Select Copy Only or Copy & Auto-Paste from the Windows tray menu, then retry."
@@ -704,10 +708,12 @@ private fun StandbyHomeContent(
             audioEnabled = uiState.audioEnabled,
             cropAfterCameraCapture = uiState.cropAfterCameraCapture,
             cropAfterGalleryShare = uiState.cropAfterGalleryShare,
+            hideFromScreenshots = uiState.hideFromScreenshots,
             onToggleCameraEnabled = onToggleCameraEnabled,
             onToggleAudioEnabled = onToggleAudioEnabled,
             onToggleCropCamera = onToggleCropCamera,
             onToggleCropGallery = onToggleCropGallery,
+            onToggleHideFromScreenshots = onToggleHideFromScreenshots,
             onDismiss = { showSettingsSheet = false },
         )
     }
@@ -768,7 +774,11 @@ private fun ActiveCameraContent(
     val isDisposed = remember { AtomicBoolean(false) }
 
     val qrAnalyzer = remember {
-        QrPairingAnalyzer(onQrDecoded = onQrDecoded, onQrInvalid = onQrInvalid)
+        QrPairingAnalyzer(
+            callbackExecutor = ContextCompat.getMainExecutor(context),
+            onQrDecoded = onQrDecoded,
+            onQrInvalid = onQrInvalid,
+        )
     }
 
     DisposableEffect(Unit) {
@@ -1589,10 +1599,12 @@ fun LanClipSettingsSheet(
     audioEnabled: Boolean,
     cropAfterCameraCapture: Boolean,
     cropAfterGalleryShare: Boolean,
+    hideFromScreenshots: Boolean,
     onToggleCameraEnabled: (Boolean) -> Unit,
     onToggleAudioEnabled: (Boolean) -> Unit,
     onToggleCropCamera: (Boolean) -> Unit,
     onToggleCropGallery: (Boolean) -> Unit,
+    onToggleHideFromScreenshots: (Boolean) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -1689,6 +1701,13 @@ fun LanClipSettingsSheet(
                         title = "Crop shared image from gallery",
                         subtitle = "Open crop editor when sharing to LanClip",
                         onCheckedChange = onToggleCropGallery,
+                    )
+                    HorizontalDivider(color = Color(0xFF1E293B), thickness = 1.dp)
+                    SettingsSwitchRow(
+                        checked = hideFromScreenshots,
+                        title = "Hide camera and review screens",
+                        subtitle = "Block screenshots and hide them in Recents",
+                        onCheckedChange = onToggleHideFromScreenshots,
                     )
                 }
             }
@@ -1793,7 +1812,7 @@ private fun StatusPill(
 ) {
     val (dotColor, label) = when (status) {
         is ConnectionStatus.Connected -> Color(0xFF22C55E) to "Connected: ${status.host}"
-        is ConnectionStatus.SessionExpired -> Color(0xFFEF4444) to "Session Expired — Scan QR"
+        is ConnectionStatus.SessionExpired -> Color(0xFFEF4444) to "Could Not Verify PC"
         is ConnectionStatus.Unreachable -> if (status.reason == "DISABLED") {
             Color(0xFFF59E0B) to "Host Disabled on PC"
         } else {

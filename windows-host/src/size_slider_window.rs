@@ -11,8 +11,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
-    InitCommonControlsEx, ICC_BAR_CLASSES, INITCOMMONCONTROLSEX, TBS_AUTOTICKS, TBS_HORZ,
-    TBM_SETPOS, TBM_SETRANGE, TBM_SETTICFREQ, TRACKBAR_CLASSW,
+    InitCommonControlsEx, ICC_BAR_CLASSES, INITCOMMONCONTROLSEX, TBM_SETPOS, TBM_SETRANGE,
+    TBM_SETTICFREQ, TBS_AUTOTICKS, TBS_HORZ, TRACKBAR_CLASSW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -279,7 +279,8 @@ unsafe extern "system" fn slider_wnd_proc(
             if !ptr.is_null() {
                 let st = &mut *ptr;
                 if !st.trackbar_hwnd.is_invalid() {
-                    let tick = SendMessageW(st.trackbar_hwnd, TBM_GETPOS, WPARAM(0), LPARAM(0)).0
+                    let tick = SendMessageW(st.trackbar_hwnd, TBM_GETPOS, WPARAM(0), LPARAM(0))
+                        .0
                         .clamp(0, SLIDER_MAX_TICK as isize) as u32;
                     let new_kb = slider_tick_to_kb(tick);
                     let scroll_code = (wparam.0 & 0xFFFF) as u32;
@@ -319,12 +320,22 @@ unsafe extern "system" fn slider_wnd_proc(
                 let mut hdr_rc = readout_rect(&rc);
                 SetTextColor(hdc, COLORREF(0x001B1818));
                 let mut title_w: Vec<u16> = "Max Image Size".encode_utf16().collect();
-                DrawTextW(hdc, &mut title_w, &mut hdr_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                DrawTextW(
+                    hdc,
+                    &mut title_w,
+                    &mut hdr_rc,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                );
 
                 SetTextColor(hdc, COLORREF(0x0088940D)); // Teal #0D9488 in BGR
                 let value_label = format_image_kb(st.current_kb);
                 let mut value_w: Vec<u16> = value_label.encode_utf16().collect();
-                DrawTextW(hdc, &mut value_w, &mut hdr_rc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+                DrawTextW(
+                    hdc,
+                    &mut value_w,
+                    &mut hdr_rc,
+                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+                );
 
                 SelectObject(hdc, st.body_font);
                 SetTextColor(hdc, COLORREF(0x008B7464)); // Slate #64748B in BGR
@@ -335,10 +346,20 @@ unsafe extern "system" fn slider_wnd_proc(
                     bottom: 102,
                 };
                 let mut min_w: Vec<u16> = "50 KB".encode_utf16().collect();
-                DrawTextW(hdc, &mut min_w, &mut axis_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                DrawTextW(
+                    hdc,
+                    &mut min_w,
+                    &mut axis_rc,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                );
 
                 let mut max_w: Vec<u16> = "Original".encode_utf16().collect();
-                DrawTextW(hdc, &mut max_w, &mut axis_rc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+                DrawTextW(
+                    hdc,
+                    &mut max_w,
+                    &mut axis_rc,
+                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+                );
 
                 SelectObject(hdc, old_font);
             }

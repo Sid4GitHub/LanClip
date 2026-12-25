@@ -1160,15 +1160,18 @@ dependencies = [
 
 [[package]]
 name = "lanclip-host"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
  "axum",
  "base64 0.22.1",
  "hkdf",
+ "hmac",
  "http",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "image",
  "ml-kem",
  "qrcode",

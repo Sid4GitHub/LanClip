@@ -1,5 +1,5 @@
 use std::ffi::c_void;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 
 use anyhow::{anyhow, Result};
 use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS, NO_ERROR};
@@ -23,6 +23,7 @@ pub struct SelectedAdapter {
     pub prefix_len: u8,
     pub has_gateway: bool,
     pub metric: u32,
+    pub interface_index: u32,
 }
 
 pub fn is_rfc1918(ip: Ipv4Addr) -> bool {
@@ -46,6 +47,29 @@ pub fn same_subnet(peer_ip: Ipv4Addr, host_ip: Ipv4Addr, netmask: Ipv4Addr) -> b
     (u32::from(peer_ip) & mask) == (u32::from(host_ip) & mask)
 }
 
+/// Log form of an address: enough to tell devices apart, not enough to map the network.
+pub fn redact_ip(ip: impl Into<IpAddr>) -> String {
+    match ip.into() {
+        IpAddr::V4(v4) => format!("*.*.*.{}", v4.octets()[3]),
+        IpAddr::V6(_) => "ipv6".into(),
+    }
+}
+
+pub fn redact_mac(mac: Option<[u8; 6]>) -> String {
+    mac.map_or_else(
+        || "unknown".into(),
+        |m| format!("**:**:**:**:**:{:02X}", m[5]),
+    )
+}
+
+/// PPP, proprietary virtual (Wintun, TAP) and tunnel interfaces are never the home LAN.
+fn is_virtual_interface_type(if_type: u32) -> bool {
+    const PPP: u32 = 23;
+    const PROP_VIRTUAL: u32 = 53;
+    const TUNNEL: u32 = 131;
+    matches!(if_type, PPP | PROP_VIRTUAL | TUNNEL)
+}
+
 pub fn is_virtual_or_vpn_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     const BLOCKED: &[&str] = &[
@@ -62,6 +86,12 @@ pub fn is_virtual_or_vpn_name(name: &str) -> bool {
         "hamachi",
         "virtualbox",
         "vmware",
+        "nordlynx",
+        "anyconnect",
+        "cisco secure client",
+        "fortinet",
+        "globalprotect",
+        "pangp",
         "npcap loopback",
         "loopback",
     ];
@@ -75,7 +105,8 @@ unsafe fn pwstr_to_string(ptr: windows::core::PWSTR) -> String {
     ptr.to_string().unwrap_or_default()
 }
 
-pub fn select_lan_adapter() -> Result<SelectedAdapter> {
+/// Picks the best private LAN address, or keeps current if it is still usable.
+pub fn select_lan_adapter(current: Option<Ipv4Addr>) -> Result<SelectedAdapter> {
     let mut out_len: u32 = 32 * 1024;
     let mut buf: Vec<u8>;
 
@@ -107,7 +138,10 @@ pub fn select_lan_adapter() -> Result<SelectedAdapter> {
         let adapter = unsafe { &*adapter_ptr };
         adapter_ptr = adapter.Next;
 
-        if adapter.OperStatus != IF_OPER_STATUS_UP || adapter.IfType == IF_TYPE_SOFTWARE_LOOPBACK {
+        if adapter.OperStatus != IF_OPER_STATUS_UP
+            || adapter.IfType == IF_TYPE_SOFTWARE_LOOPBACK
+            || is_virtual_interface_type(adapter.IfType)
+        {
             continue;
         }
 
@@ -156,11 +190,12 @@ pub fn select_lan_adapter() -> Result<SelectedAdapter> {
                 prefix_len,
                 has_gateway,
                 metric: adapter.Ipv4Metric,
+                interface_index: unsafe { adapter.Anonymous1.Anonymous.IfIndex },
             });
         }
     }
 
-    candidates.sort_by_key(|a| (!a.has_gateway, a.metric));
+    candidates.sort_by_key(|a| (Some(a.ip) != current, !a.has_gateway, a.metric));
     candidates
         .into_iter()
         .next()
@@ -175,14 +210,7 @@ impl MacResolver for WindowsMacResolver {
         let src = u32::from_ne_bytes(host_ip.octets());
         let mut mac_buf = [0u8; 8];
         let mut mac_len: u32 = 6;
-        let ret = unsafe {
-            SendARP(
-                dest,
-                src,
-                mac_buf.as_mut_ptr() as *mut c_void,
-                &mut mac_len,
-            )
-        };
+        let ret = unsafe { SendARP(dest, src, mac_buf.as_mut_ptr() as *mut c_void, &mut mac_len) };
         if ret == NO_ERROR.0 && mac_len == 6 {
             let mut out = [0u8; 6];
             out.copy_from_slice(&mac_buf[..6]);
@@ -224,10 +252,26 @@ mod tests {
     }
 
     #[test]
+    fn logged_addresses_are_redacted() {
+        assert_eq!(redact_ip(Ipv4Addr::new(192, 168, 1, 50)), "*.*.*.50");
+        assert_eq!(redact_mac(Some([1, 2, 3, 4, 5, 0xAB])), "**:**:**:**:**:AB");
+        assert_eq!(redact_mac(None), "unknown");
+    }
+
+    #[test]
     fn virtual_adapter_filtering() {
         assert!(is_virtual_or_vpn_name("vEthernet (WSL (Hyper-V firewall))"));
         assert!(is_virtual_or_vpn_name("Tailscale Tunnel"));
         assert!(is_virtual_or_vpn_name("WireGuard Tunnel"));
+        assert!(is_virtual_or_vpn_name("NordLynx Tunnel"));
+        assert!(is_virtual_or_vpn_name("Cisco AnyConnect Virtual Miniport"));
+        assert!(is_virtual_or_vpn_name(
+            "Fortinet SSL VPN Virtual Ethernet Adapter"
+        ));
+        assert!(is_virtual_or_vpn_name("PANGP Virtual Ethernet Adapter"));
+        assert!(is_virtual_interface_type(53) && is_virtual_interface_type(131));
+        // Ethernet and Wi-Fi.
+        assert!(!is_virtual_interface_type(6) && !is_virtual_interface_type(71));
         assert!(!is_virtual_or_vpn_name("Wi-Fi"));
         assert!(!is_virtual_or_vpn_name("Intel(R) Wi-Fi 6E AX211 160MHz"));
     }

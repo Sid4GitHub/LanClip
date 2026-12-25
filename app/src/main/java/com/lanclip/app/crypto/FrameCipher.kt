@@ -11,7 +11,7 @@ import javax.crypto.spec.SecretKeySpec
 object FrameCipher {
     const val HEADER_LEN = 46
     const val GCM_TAG_LEN = 16
-    const val PROTOCOL_VERSION: Byte = 0x01
+    const val PROTOCOL_VERSION: Byte = 0x02
 
     const val FLAG_JPEG: Byte = 0x01
     const val FLAG_WEBP: Byte = 0x02

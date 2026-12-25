@@ -10,10 +10,10 @@ LanClip is a local-first, post-quantum-encrypted LAN camera, crop/whitener, and 
 
 ## Key Features
 
-- **Post-Quantum + Classical Pairing (`LCLP v1`)**: Pairs via a local QR scan using NIST FIPS 203 **ML-KEM-768** + **X25519** + **HKDF-SHA256** with AES-256-GCM transcript proofs, monotonic sequence replay protection (`SeqNum`), and Windows L2 ARP MAC pinning.
+- **Post-Quantum + Classical Pairing (`LCLP v2`)**: Pairs via a local QR scan using NIST FIPS 203 **ML-KEM-768** + **X25519** + **HKDF-SHA256** with AES-256-GCM transcript proofs. Requests and answers are both authenticated, keys change every 256 messages, and a 64-number window blocks replays.
 - **Strict LAN & Network Isolation**:
   - **Android**: Rejects public, loopback, link-local, or IPv6 endpoints (`Rfc1918Validator`), binds HTTP requests strictly to `TRANSPORT_WIFI`, seals session keys via Android Keystore AES-256-GCM + DataStore (`allowBackup="false"`), and requests no storage or location permissions.
-  - **Windows**: Binds `axum` only to the active private RFC 1918 adapter IP (default port `54821`), checks peer subnet masks and MAC addresses, blocks browser headers (`Origin`, `Referer`, `Sec-Fetch-*`), enforces pre-auth rate limits, persists session keys via DPAPI (`session.bin`), and resets to **Copy Only (Default)** on startup.
+  - **Windows**: Binds `axum` only to the active private RFC 1918 adapter IP (default port `54821`), follows network changes, checks peer subnet masks, warns about a changed phone MAC address, blocks browser headers (`Origin`, `Referer`, `Sec-Fetch-*`), enforces pre-auth rate limits, persists session keys via DPAPI (`session.bin`), and resets to **Copy Only (Default)** on startup.
 - **Battery-Safe Camera, 5-Shot Queue & Configurable Modes**:
   - Opens in **Standby Home** (`CameraMode.OFF`), reconnects automatically on app resume / screen unlock (`ACTION_USER_PRESENT`), and tears down CameraX on **Close** / **Back**, `ON_STOP`, device lock (`ACTION_SCREEN_OFF`), or 60 seconds of inactivity.
   - Rapid non-crop snaps enter an in-memory **5-shot `CaptureQueue`** (`500ms` cooldown, 20%-step shutter gauge) as compressed JPEGs. Supports pinch-to-zoom, tap autofocus, zoom-reset badge, and flash toggle.
@@ -27,7 +27,7 @@ LanClip is a local-first, post-quantum-encrypted LAN camera, crop/whitener, and 
   - Android records 16 kHz mono 16-bit PCM (`0.15s–120s`, chunked `16 KiB` RAM buffers, zeroed on stop/lock) for **Voice Note** (audio-only) or **Review & Voice** (image + audio bundle).
   - Windows enforces a post-auth `AudioPolicyGate` (disabled by default) and is the only side that optionally calls Groq Whisper (`whisper-large-v3`, `language=en`) over TLS 1.2+ with public-only DNS filtering, silence trimming, and transcript sanitization.
 - **Windows Tray Host & Live Size Sync**:
-  - Lightweight Win32 tray binary with **Copy Only (Default)**, **Copy & Auto-Paste**, **Disabled**, **Image Size** flyout slider (`50 KB`–`2900 KB` or `Original`, synced live to Android), **Save Images to Documents\LanClip**, **Enable Audio Transcription (Groq)**, **Write Audio Text with Image**, **Enable Notifications**, **Show Pairing QR** (`120s` TTL), and **Unpair Device**.
+  - Lightweight Win32 tray binary with **Copy Only (Default)**, **Copy & Auto-Paste**, **Disabled**, **Image Size** flyout slider (`50 KB`–`2900 KB` or `Original`, synced live to Android), **Save Images to Documents\LanClip**, **Enable Audio Transcription (Groq)**, **Write Audio Text with Image**, **Allow Clipboard History** (off by default), **Enable Notifications**, **Show Pairing QR** (`120s` TTL), **Trust Phone's New Address**, **Unpair Device**, **Open Log Folder** and **Copy Diagnostics**.
 - **Production Hardening**:
   - Zero Android runtime temp photo files, release log stripping (`CameraXConfig` `Log.ERROR` + R8 `keepRules`), single shared `OkHttpClient` pool, `2 MiB` rotating metadata-only Windows logs, and signed R8-optimized Android release builds.
 
@@ -37,22 +37,25 @@ LanClip is a local-first, post-quantum-encrypted LAN camera, crop/whitener, and 
 
 ```text
 LanClip/
-├── app/                     # Android client (Kotlin, Compose, CameraX, ML Kit, Bouncy Castle)
+├── app/                     # Android client (Kotlin, Compose, CameraX, ZXing, Bouncy Castle)
 │   ├── src/main/
 │   │   ├── java/com/lanclip/app/
 │   │   │   ├── audio/       # Chunked RAM-only 16 kHz PCM recorder & media bundle encoder
 │   │   │   ├── camera/      # CameraX capture, CaptureQueue (max 5), Crop/Brush geometry & JPEG encoder
 │   │   │   ├── crypto/      # ML-KEM-768 + X25519 handshake, LCLP frames & Keystore-sealed DataStore
-│   │   │   ├── network/     # RFC 1918 validator, Wi-Fi Network monitor & OkHttp LAN client
-│   │   │   ├── qr/          # Bundled ML Kit QR pairing frame analyzer
+│   │   │   ├── network/     # RFC 1918 validator, Wi-Fi monitor, PC discovery & OkHttp LAN client
+│   │   │   ├── qr/          # Offline ZXing QR pairing frame analyzer
 │   │   │   └── ui/          # Standby Home, ActiveCameraContent, CropImageScreen (Brush/Undo), ViewModel
-│   │   └── keepRules/       # R8 keep rules for ComponentRegistrar constructors & log stripping
-│   └── src/test/            # 61 JVM unit tests across 9 files (crypto, RFC 1918, queue, crop, brush, audio, state)
+│   │   └── keepRules/       # R8 log stripping
+│   └── src/test/            # JVM unit tests (crypto, storage, network, view model flows, media)
 ├── windows-host/            # Windows tray receiver (Rust, Win32, Axum, ml-kem, x25519-dalek, DPAPI)
-│   └── src/                 # 15 modules (37 tests in 12 modules): LAN server, audio/Groq, clipboard & tray UI
+│   └── src/                 # LAN server, sessions, discovery, audio/Groq, clipboard & tray UI
+├── scripts/                 # Interop test, release packaging & per-user installer
 └── docs/
-    ├── ARCHITECTURE.md      # HLD, component diagrams, LCLP v1 wire format, security & limits
-    └── VERIFICATION.md      # Firewall setup, build commands, E2E/audio/brush & security checks
+    ├── ARCHITECTURE.md      # HLD, component diagrams, LCLP v2 wire format, security & limits
+    ├── VERIFICATION.md      # Firewall setup, build commands, E2E/audio/brush & security checks
+    ├── SYSTEM_IMPROVEMENTS.md      # Stability, security, performance, quality & operations, with status
+    └── FUNCTIONAL_IMPROVEMENTS.md  # Backlog: user-visible bugs, limitations & feature ideas
 ```
 
 ---
@@ -88,7 +91,7 @@ If prompted by Windows Firewall, allow inbound TCP traffic on port `54821` for t
 From the repository root:
 
 ```powershell
-# Run JVM unit tests (61 tests)
+# Run JVM unit tests
 .\gradlew.bat :app:testDebugUnitTest
 
 # Build debug APK
@@ -117,6 +120,14 @@ Then run:
 
 The signed APK is output to `app/build/outputs/apk/release/app-release.apk`. *(If switching from a debug install, uninstall `com.lanclip.app` first due to signing-key mismatch.)*
 
+### 3. Package a Release
+
+```powershell
+.\scripts\package-release.ps1   # builds both apps into dist\<version> with SHA256SUMS.txt
+```
+
+It includes `install.ps1`, which installs the host for the current user, adds the Private firewall rule and can start it at sign-in (`-Autostart`). Pass `-CertificateThumbprint` to sign the host. See [CHANGELOG.md](CHANGELOG.md).
+
 ---
 
 ## Usage
@@ -133,8 +144,10 @@ The signed APK is output to `app/build/outputs/apk/release/app-release.apk`. *(I
 
 ## Documentation
 
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — System/component HLD, `LCLP v1` wire format, security/audio boundary, storage & limits.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — System/component HLD, `LCLP v2` wire format, security/audio boundary, storage & limits.
 - [docs/VERIFICATION.md](docs/VERIFICATION.md) — Private Firewall setup, build/test commands, E2E/audio/brush checks, and adversarial verification.
+- [docs/SYSTEM_IMPROVEMENTS.md](docs/SYSTEM_IMPROVEMENTS.md) — Stability, security, performance, quality and operations items, with status.
+- [docs/FUNCTIONAL_IMPROVEMENTS.md](docs/FUNCTIONAL_IMPROVEMENTS.md) — Backlog of user-visible bugs, limitations, and feature ideas.
 
 ---
 

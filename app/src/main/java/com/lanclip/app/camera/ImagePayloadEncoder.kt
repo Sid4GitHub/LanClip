@@ -12,11 +12,12 @@ import androidx.core.graphics.scale
 import androidx.core.graphics.withMatrix
 import androidx.core.graphics.withTranslation
 import com.lanclip.app.crypto.FrameCipher
-import java.io.ByteArrayOutputStream
+import java.io.OutputStream
 import java.util.Arrays
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 /**
  * Shared JPEG encoding, adaptive KB budget compression, alpha white-compositing, and
@@ -26,6 +27,10 @@ object ImagePayloadEncoder {
     const val ORIGINAL_MAX_EDGE_PX = 4096
     const val ORIGINAL_JPEG_QUALITY = 90
     const val MIN_SCALED_EDGE_PX = 320
+
+    /** About 128 MB and 68 MB as ARGB_8888. The smaller one still fits a 4096 x 4096 image. */
+    const val DEFAULT_MAX_DECODE_PIXELS = 32_000_000L
+    const val LOW_MEMORY_MAX_DECODE_PIXELS = 17_000_000L
 
     fun targetMaxEdgeForKb(maxKb: Int): Int {
         val clamped = maxKb.coerceIn(50, 2900)
@@ -58,7 +63,10 @@ object ImagePayloadEncoder {
 
         val shrinkQualities = intArrayOf(68, 52, 38)
         while (currentEdge > MIN_SCALED_EDGE_PX) {
-            val nextEdge = (currentEdge * 0.8f).roundToInt().coerceIn(MIN_SCALED_EDGE_PX, currentEdge - 1)
+            // File size follows the pixel count, so skip sizes that even the lowest quality cannot fit.
+            val lowestQualitySize = bestBytes?.size ?: maxBytes
+            val scale = min(0.8f, sqrt(maxBytes.toFloat() / lowestQualitySize))
+            val nextEdge = (currentEdge * scale).roundToInt().coerceIn(MIN_SCALED_EDGE_PX, currentEdge - 1)
             currentEdge = nextEdge
             for (q in shrinkQualities) {
                 val candidate = encodeAtEdgeAndQuality(currentEdge, q)
@@ -362,21 +370,71 @@ object ImagePayloadEncoder {
         return source.scale(targetW, targetH)
     }
 
-    fun computeInSampleSize(width: Int, height: Int, maxEdge: Int): Int {
+    /** Most pixels a decode may allocate. Lowered at startup on devices with little memory. */
+    @Volatile
+    var maxDecodePixels: Long = DEFAULT_MAX_DECODE_PIXELS
+
+    /** Smallest power-of-two sample that reaches [maxEdge] and stays within [maxPixels]. */
+    fun computeInSampleSize(
+        width: Int,
+        height: Int,
+        maxEdge: Int,
+        maxPixels: Long = maxDecodePixels,
+    ): Int {
         var inSampleSize = 1
         var longest = max(width, height)
-        while (longest / 2 >= maxEdge) {
+        while (
+            longest / 2 >= maxEdge ||
+            (width.toLong() / inSampleSize) * (height.toLong() / inSampleSize) > maxPixels
+        ) {
             inSampleSize *= 2
             longest /= 2
         }
         return inSampleSize
     }
 
-    private fun compressJpeg(bitmap: Bitmap, quality: Int): ByteArray {
-        val out = ByteArrayOutputStream(128 * 1024)
-        check(bitmap.compress(Bitmap.CompressFormat.JPEG, quality, out)) {
-            "JPEG compression failed"
+    /** Runs [decode] once more at double the sample size if the first try runs out of memory. */
+    internal inline fun <T> retrySmallerOnOutOfMemory(sampleSize: Int, decode: (Int) -> T): T =
+        try {
+            decode(sampleSize)
+        } catch (_: OutOfMemoryError) {
+            decode(sampleSize * 2)
         }
-        return out.toByteArray()
+
+    private fun compressJpeg(bitmap: Bitmap, quality: Int): ByteArray {
+        val out = WipingOutputStream(128 * 1024)
+        try {
+            check(bitmap.compress(Bitmap.CompressFormat.JPEG, quality, out)) {
+                "JPEG compression failed"
+            }
+            return out.toByteArray()
+        } finally {
+            out.wipe()
+        }
+    }
+}
+
+/** Like [java.io.ByteArrayOutputStream], but leaves no photo data behind when it grows or is done with. */
+internal class WipingOutputStream(initialSize: Int) : OutputStream() {
+    private var buffer = ByteArray(initialSize.coerceAtLeast(1))
+    private var size = 0
+
+    override fun write(b: Int) = write(byteArrayOf(b.toByte()), 0, 1)
+
+    override fun write(b: ByteArray, off: Int, len: Int) {
+        if (size + len > buffer.size) {
+            val old = buffer
+            buffer = old.copyOf(max(old.size * 2, size + len))
+            Arrays.fill(old, 0.toByte())
+        }
+        System.arraycopy(b, off, buffer, size, len)
+        size += len
+    }
+
+    fun toByteArray(): ByteArray = buffer.copyOf(size)
+
+    fun wipe() {
+        Arrays.fill(buffer, 0.toByte())
+        size = 0
     }
 }

@@ -10,13 +10,22 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.concurrent.atomic.AtomicBoolean
 
+/** The Wi-Fi network requests must use, if there is one. */
+interface WifiSource {
+    val wifiNetwork: StateFlow<Network?>
+    fun start()
+    fun stop()
+    fun currentWifiNetwork(): Network?
+    fun syncCurrentNetwork(): Network?
+}
+
 /**
  * Tracks the active TRANSPORT_WIFI Network handle without requesting any location permissions.
  */
-class WifiNetworkMonitor(context: Context) {
+class WifiNetworkMonitor(context: Context) : WifiSource {
     private val cm = context.applicationContext.getSystemService(ConnectivityManager::class.java)
     private val _wifiNetwork = MutableStateFlow<Network?>(findCurrentWifiNetwork())
-    val wifiNetwork: StateFlow<Network?> = _wifiNetwork.asStateFlow()
+    override val wifiNetwork: StateFlow<Network?> = _wifiNetwork.asStateFlow()
     private val started = AtomicBoolean(false)
 
     private val callback = object : ConnectivityManager.NetworkCallback() {
@@ -41,7 +50,7 @@ class WifiNetworkMonitor(context: Context) {
         }
     }
 
-    fun start() {
+    override fun start() {
         if (!started.compareAndSet(false, true)) return
         val request = NetworkRequest.Builder()
             .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
@@ -56,7 +65,7 @@ class WifiNetworkMonitor(context: Context) {
         _wifiNetwork.value = findCurrentWifiNetwork()
     }
 
-    fun stop() {
+    override fun stop() {
         if (!started.compareAndSet(true, false)) return
         try {
             cm.unregisterNetworkCallback(callback)
@@ -65,7 +74,7 @@ class WifiNetworkMonitor(context: Context) {
         _wifiNetwork.value = null
     }
 
-    fun currentWifiNetwork(): Network? {
+    override fun currentWifiNetwork(): Network? {
         val current = _wifiNetwork.value
         if (current != null && isWifiNetwork(current)) {
             return current
@@ -75,7 +84,7 @@ class WifiNetworkMonitor(context: Context) {
         return refreshed
     }
 
-    fun syncCurrentNetwork(): Network? {
+    override fun syncCurrentNetwork(): Network? {
         val refreshed = findCurrentWifiNetwork()
         _wifiNetwork.value = refreshed
         return refreshed

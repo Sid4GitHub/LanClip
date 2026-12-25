@@ -90,9 +90,10 @@ class CameraXImagePayloadProvider(
                             bounds.outHeight,
                             decodeTargetEdge,
                         )
-                        val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
-                        decoded = BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size, decodeOpts)
-                            ?: error("Failed to decode captured JPEG frame")
+                        decoded = ImagePayloadEncoder.retrySmallerOnOutOfMemory(sampleSize) { sample ->
+                            val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
+                            BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size, decodeOpts)
+                        } ?: error("Failed to decode captured JPEG frame")
                     } finally {
                         // Wipe raw JPEG immediately after decoding so compressed + uncompressed frames don't co-reside.
                         Arrays.fill(jpegBytes, 0.toByte())

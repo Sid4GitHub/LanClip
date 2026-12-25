@@ -16,8 +16,8 @@ use serde::Deserialize;
 use tokio::sync::Semaphore;
 use windows::core::{w, PCWSTR};
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
-    REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE,
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_EXPAND_SZ,
+    REG_SZ, REG_VALUE_TYPE,
 };
 use zeroize::Zeroizing;
 
@@ -78,7 +78,8 @@ impl Resolve for PublicOnlyGroqResolver {
 
             let iter: Addrs = Box::new(public_addrs.into_iter());
             Ok(iter)
-        }) as Pin<Box<dyn Future<Output = Result<Addrs, Box<dyn StdError + Send + Sync>>> + Send>>
+        })
+            as Pin<Box<dyn Future<Output = Result<Addrs, Box<dyn StdError + Send + Sync>>> + Send>>
     }
 }
 
@@ -163,15 +164,7 @@ pub fn validate_api_key(raw: &str) -> Result<Zeroizing<String>, AppError> {
 fn read_user_env_from_registry() -> Option<Zeroizing<String>> {
     unsafe {
         let mut hkey = HKEY::default();
-        if RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            w!("Environment"),
-            0,
-            KEY_READ,
-            &mut hkey,
-        )
-        .is_err()
-        {
+        if RegOpenKeyExW(HKEY_CURRENT_USER, w!("Environment"), 0, KEY_READ, &mut hkey).is_err() {
             return None;
         }
 
@@ -180,8 +173,15 @@ fn read_user_env_from_registry() -> Option<Zeroizing<String>> {
             let mut val_type = REG_VALUE_TYPE::default();
             let mut byte_len: u32 = 0;
 
-            if RegQueryValueExW(hkey, value_name, None, Some(&mut val_type), None, Some(&mut byte_len))
-                .is_err()
+            if RegQueryValueExW(
+                hkey,
+                value_name,
+                None,
+                Some(&mut val_type),
+                None,
+                Some(&mut byte_len),
+            )
+            .is_err()
             {
                 return None;
             }
@@ -432,14 +432,21 @@ impl GroqClient {
     }
 }
 
-async fn read_bounded_body(mut resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>, AppError> {
+async fn read_bounded_body(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, AppError> {
     if let Some(len) = resp.content_length() {
         if len > max_bytes as u64 {
             return Err(AppError::TranscriptionFailed);
         }
     }
     let mut out = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|_| AppError::TranscriptionFailed)? {
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|_| AppError::TranscriptionFailed)?
+    {
         if out.len().saturating_add(chunk.len()) > max_bytes {
             return Err(AppError::TranscriptionFailed);
         }

@@ -1,0 +1,39 @@
+# Checked in CI with `cargo deny check`.
+[graph]
+targets = ["x86_64-pc-windows-msvc"]
+
+[advisories]
+yanked = "deny"
+ignore = [
+    # Only affects Edwards and Ristretto points on the AVX-512 backend. LanClip uses X25519, which the
+    # advisory lists as unaffected, and stable Rust does not build that backend. No fixed 4.x exists.
+    { id = "RUSTSEC-2026-0620", reason = "X25519 is unaffected; remove once x25519-dalek moves on" },
+]
+
+[licenses]
+private = { ignore = true }
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-1-Clause",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+unused-allowed-license = "allow"
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
