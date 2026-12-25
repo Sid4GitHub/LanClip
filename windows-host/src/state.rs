@@ -209,7 +209,7 @@ pub trait MacResolver: Send + Sync {
 }
 
 use crate::crypto::{HandshakeResponse, HostHello, SessionKey, APP_VERSION};
-use crate::network::redact_ip;
+use crate::network::{redact_ip, AdapterOption};
 use crate::persistence::HostPrefs;
 use crate::session_keys::{Ratchet, ReplayWindow, VERSION_2};
 
@@ -231,6 +231,10 @@ pub struct AppState {
     pub mac_resolver: Arc<dyn MacResolver>,
     /// Address the paired phone now uses, waiting for the user to trust it.
     pub unrecognized_mac: Option<[u8; 6]>,
+    /// ID of the network adapter the user chose. `None` picks one automatically.
+    pub preferred_adapter: Option<String>,
+    /// Usable adapters at the last network check, for the tray menu.
+    pub adapters: Vec<AdapterOption>,
 }
 
 impl AppState {
@@ -242,6 +246,7 @@ impl AppState {
             audio_enabled: self.audio_enabled,
             audio_write_enabled: self.audio_write_enabled,
             allow_clipboard_history: self.allow_clipboard_history,
+            preferred_adapter: self.preferred_adapter.clone(),
         }
     }
 
@@ -383,6 +388,8 @@ impl AppState {
             ui_tx: None,
             mac_resolver: Arc::new(NoMac),
             unrecognized_mac: None,
+            preferred_adapter: None,
+            adapters: Vec::new(),
         }
     }
 }

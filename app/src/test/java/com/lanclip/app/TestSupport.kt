@@ -1,5 +1,6 @@
 package com.lanclip.app
 
+import android.graphics.Bitmap
 import android.net.Network
 import com.lanclip.app.crypto.PairedSession
 import com.lanclip.app.crypto.SessionKeys
@@ -39,3 +40,6 @@ fun testSession(): PairedSession = PairedSession(
 
 /** The unit test version of android.jar has no public way to create a Network. */
 fun testNetwork(): Network = Network::class.java.getDeclaredConstructor().apply { isAccessible = true }.newInstance()
+
+/** Has no pixels. Its methods return default values. */
+fun testBitmap(): Bitmap = Bitmap::class.java.getDeclaredConstructor().apply { isAccessible = true }.newInstance()

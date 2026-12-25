@@ -14,7 +14,7 @@ use tracing_subscriber::EnvFilter;
 use windows::core::PCWSTR;
 use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
 
-use lanclip_core::network::{select_lan_adapter, WindowsMacResolver};
+use lanclip_core::network::{list_lan_adapters, WindowsMacResolver};
 use lanclip_core::persistence::{app_data_dir, load_prefs, DpapiSessionBackend, OutdatedSession};
 use lanclip_core::security::RateLimiter;
 use lanclip_core::server::{build_router, expire_pending};
@@ -233,6 +233,8 @@ fn run_app() -> Result<()> {
         ui_tx: Some(proxy_tx),
         mac_resolver: Arc::new(WindowsMacResolver),
         unrecognized_mac: None,
+        preferred_adapter: prefs.preferred_adapter,
+        adapters: Vec::new(),
     }));
 
     // Forward UI commands via bounded queue and wake the Win32 GetMessageW loop immediately.
@@ -268,7 +270,7 @@ fn run_app() -> Result<()> {
     rt.spawn(async move {
         let router = build_router(server_state.clone(), server_rate_limiter, server_sessions);
         let start = || {
-            lanclip_core::net_service::run(server_state.clone(), router.clone(), select_lan_adapter)
+            lanclip_core::net_service::run(server_state.clone(), router.clone(), list_lan_adapters)
         };
         supervise(start, &RESTART_BACKOFF).await;
 

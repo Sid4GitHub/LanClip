@@ -3,6 +3,7 @@ package com.lanclip.app
 import com.lanclip.app.crypto.HybridKemHandshake
 import com.lanclip.app.crypto.PairedSession
 import com.lanclip.app.crypto.SessionKeys
+import com.lanclip.app.network.HostErrorKind
 import com.lanclip.app.network.ImageSendResult
 import com.lanclip.app.network.PingResult
 import com.lanclip.app.network.ResponseReader
@@ -11,6 +12,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.ByteBuffer
 
@@ -58,15 +60,56 @@ class ResponseReaderTest {
     @Test
     fun fakedOrReplayedAnswersNeverCountAsSuccessOrShowTheirText() {
         val fake = """{"status":"copied","mode":"copy_only","message":"visit evil.example"}""".toByteArray()
-        assertEquals(PingResult.Unreachable, ResponseReader.ping(200, fake, session, 5L))
-        assertEquals(ImageSendResult.Unreachable, ResponseReader.send(200, fake, session, 5L))
+        assertEquals(PingResult.HostError(HostErrorKind.OTHER), ResponseReader.ping(200, fake, session, 5L))
+        assertEquals(ImageSendResult.HostError(HostErrorKind.OTHER), ResponseReader.send(200, fake, session, 5L))
         assertEquals(ImageSendResult.Unverified, ResponseReader.send(401, fake, session, 5L))
-        val busy = ResponseReader.send(429, fake, session, 5L) as ImageSendResult.Rejected
-        assertFalse(busy.message.contains("evil"))
+        val tooLarge = ResponseReader.send(413, fake, session, 5L) as ImageSendResult.Rejected
+        assertFalse(tooLarge.message.contains("evil"))
+        assertFalse(ResponseReader.unpaired(fake, session, 5L))
 
         // A genuine answer to the previous request.
         val old = sealed("/v2/image", 200, """{"status":"copied"}""", seqNum = 4L)
-        assertEquals(ImageSendResult.Unreachable, ResponseReader.send(200, old, session, 5L))
+        assertEquals(ImageSendResult.HostError(HostErrorKind.OTHER), ResponseReader.send(200, old, session, 5L))
+    }
+
+    @Test
+    fun plainErrorsKeepTheirMeaningInsteadOfLookingUnreachable() {
+        val kinds = mapOf(
+            409 to HostErrorKind.REPLAY_REJECTED,
+            429 to HostErrorKind.RATE_LIMITED,
+            503 to HostErrorKind.BUSY,
+            400 to HostErrorKind.OTHER,
+            500 to HostErrorKind.OTHER,
+        )
+        for ((code, kind) in kinds) {
+            assertEquals(PingResult.HostError(kind), ResponseReader.ping(code, ByteArray(0), session, 5L))
+            assertEquals(ImageSendResult.HostError(kind), ResponseReader.send(code, ByteArray(0), session, 5L))
+        }
+        assertEquals(PingResult.Unverified, ResponseReader.ping(401, ByteArray(0), session, 5L))
+    }
+
+    @Test
+    fun deliveryDetailsAreReadAndMissingFromAnOlderHost() {
+        val full = sealed(
+            "/v2/image",
+            200,
+            """{"status":"pasted","max_image_kb":null,"audio_status":"transcribed","mode":"auto_paste",
+                "audio_enabled":true,"audio_write_enabled":false,"image_status":"pasted","text_status":"failed",
+                "copy_reason":null,"saved":false}""",
+        )
+        assertEquals(
+            ImageSendResult.Success(
+                "pasted", null, "transcribed", "auto_paste", true, false, "pasted", "failed", null,
+            ),
+            ResponseReader.send(200, full, session, 5L),
+        )
+        val old = sealed("/v2/image", 200, """{"status":"copied","max_image_kb":300,"audio_status":null}""")
+        assertEquals(ImageSendResult.Success("copied", 300), ResponseReader.send(200, old, session, 5L))
+
+        // Unpaired while the PC worked on the item.
+        val gone = sealed("/v2/image", 401, """{"error":"UNAUTHORIZED","message":"x"}""")
+        assertEquals(ImageSendResult.Unverified, ResponseReader.send(401, gone, session, 5L))
+        assertTrue(ResponseReader.unpaired(sealed("/v2/unpair", 200, """{"status":"ok"}"""), session, 5L))
     }
 
     @Test

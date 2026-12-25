@@ -62,6 +62,9 @@ pub struct HostPrefs {
     pub audio_write_enabled: bool,
     #[serde(default)]
     pub allow_clipboard_history: bool,
+    /// Windows' ID for the chosen network adapter. Its IP address may change.
+    #[serde(default)]
+    pub preferred_adapter: Option<String>,
 }
 
 impl Default for HostPrefs {
@@ -73,6 +76,7 @@ impl Default for HostPrefs {
             audio_enabled: false,
             audio_write_enabled: false,
             allow_clipboard_history: false,
+            preferred_adapter: None,
         }
     }
 }
@@ -391,6 +395,7 @@ mod tests {
         assert!(!legacy.audio_enabled);
         assert!(!legacy.audio_write_enabled);
         assert!(!legacy.allow_clipboard_history);
+        assert_eq!(legacy.preferred_adapter, None);
 
         let low: HostPrefs = serde_json::from_str(
             r#"{"notifications_enabled":true,"max_image_kb":10,"save_to_documents":true,"audio_enabled":true,"audio_write_enabled":true}"#,

@@ -18,3 +18,4 @@ keystore.properties
 *.p12
 
 .kilo
+.kotlin

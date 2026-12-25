@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
 use tokio::sync::mpsc;
-use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{
+    CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu,
+};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -16,14 +18,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WINDOW_STYLE, WM_APP, WM_KEYDOWN, WNDCLASSW,
 };
 
-use crate::clipboard::write_text_to_clipboard;
+use crate::autostart;
+use crate::clipboard::{write_clipboard, Patience};
 use crate::crypto::{build_qr_payload, generate_ephemeral_pairing, PAIRING_TTL_SECS};
 use crate::groq_client::is_groq_key_configured;
+use crate::net_service;
+use crate::network::AdapterOption;
 use crate::notify::{init_notifications, show_toast};
 use crate::persistence::{app_data_dir, save_prefs};
 use crate::qr_window::{close_qr_popup, show_qr_popup};
 use crate::security::RateLimiter;
-use crate::server::{trust_new_address, unpair_device};
+use crate::server::{trust_new_address, unpair_device, unpair_from_tray};
 use crate::session_store::SessionStore;
 use crate::size_slider_window::{
     bring_size_slider_to_front, close_size_slider_popup, show_size_slider_popup,
@@ -101,6 +106,112 @@ pub fn notify_running_instance() {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum SliderAction {
+    Open,
+    Close,
+    BringToFront(HWND),
+}
+
+/// A left click on the icon toggles the slider; the menu entry only ever shows it.
+fn slider_action(existing: Option<HWND>, toggle_if_open: bool) -> SliderAction {
+    match existing {
+        None => SliderAction::Open,
+        Some(_) if toggle_if_open => SliderAction::Close,
+        Some(hwnd) => SliderAction::BringToFront(hwnd),
+    }
+}
+
+/// One entry of the Network submenu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NetworkEntry {
+    label: String,
+    checked: bool,
+    /// Adapter to prefer when clicked. `None` is automatic.
+    adapter: Option<String>,
+    enabled: bool,
+}
+
+fn network_entries(adapters: &[AdapterOption], preferred: Option<&str>) -> Vec<NetworkEntry> {
+    let mut entries = vec![NetworkEntry {
+        label: "Automatic".into(),
+        checked: preferred.is_none(),
+        adapter: None,
+        enabled: true,
+    }];
+    for adapter in adapters {
+        if entries
+            .iter()
+            .any(|e| e.adapter.as_ref() == Some(&adapter.id))
+        {
+            continue;
+        }
+        entries.push(NetworkEntry {
+            // A single & would underline the next letter instead of being shown.
+            label: format!("{} ({})", adapter.name.replace('&', "&&"), adapter.ip),
+            checked: preferred == Some(adapter.id.as_str()),
+            adapter: Some(adapter.id.clone()),
+            enabled: true,
+        });
+    }
+    if preferred.is_some() && !entries.iter().any(|e| e.checked) {
+        entries.push(NetworkEntry {
+            label: "Chosen network is not connected".into(),
+            checked: true,
+            adapter: preferred.map(Into::into),
+            enabled: false,
+        });
+    }
+    entries
+}
+
+/// The Network submenu. Rebuilt only when its content changes.
+struct NetworkMenu {
+    submenu: Submenu,
+    shown: RefCell<Vec<(NetworkEntry, CheckMenuItem)>>,
+}
+
+impl NetworkMenu {
+    fn new() -> Self {
+        Self {
+            submenu: Submenu::new("Network", true),
+            shown: RefCell::default(),
+        }
+    }
+
+    fn refresh(&self, adapters: &[AdapterOption], preferred: Option<&str>) {
+        let entries = network_entries(adapters, preferred);
+        let mut shown = self.shown.borrow_mut();
+        if shown.iter().map(|(entry, _)| entry).eq(&entries) {
+            // Windows ticks a clicked entry by itself, so put the marks back in order.
+            for (entry, item) in shown.iter() {
+                item.set_checked(entry.checked);
+            }
+            return;
+        }
+        for (_, item) in shown.drain(..) {
+            let _ = self.submenu.remove(&item);
+        }
+        for entry in entries {
+            let item = CheckMenuItem::new(&entry.label, entry.enabled, entry.checked, None);
+            if let Err(err) = self.submenu.append(&item) {
+                tracing::warn!(error = %err, "Failed to add a network to the menu");
+                continue;
+            }
+            shown.push((entry, item));
+        }
+    }
+
+    /// The adapter choice behind a menu click, if it was one of ours.
+    fn choice(&self, id: &MenuId) -> Option<Option<String>> {
+        self.shown
+            .borrow()
+            .iter()
+            .find(|(_, item)| item.id() == id)
+            .map(|(entry, _)| entry.adapter.clone())
+    }
+}
+
 pub fn run_tray_loop(
     state: SharedState,
     mut ui_rx: mpsc::Receiver<UiCommand>,
@@ -167,6 +278,9 @@ pub fn run_tray_loop(
     );
     let toggle_notif =
         CheckMenuItem::new("Enable Notifications", true, initial_notif_enabled, None);
+    let toggle_autostart =
+        CheckMenuItem::new("Start with Windows", true, autostart::is_enabled(), None);
+    let network_menu = NetworkMenu::new();
     let show_qr = MenuItem::new("Show Pairing QR", true, None);
     let trust_address = MenuItem::new("Trust Phone's New Address", false, None);
     let unpair = MenuItem::new("Unpair Device", true, None);
@@ -186,6 +300,8 @@ pub fn run_tray_loop(
     menu.append(&toggle_audio_write)?;
     menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&toggle_notif)?;
+    menu.append(&toggle_autostart)?;
+    menu.append(&network_menu.submenu)?;
     menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&show_qr)?;
     menu.append(&trust_address)?;
@@ -205,6 +321,7 @@ pub fn run_tray_loop(
     let id_audio: MenuId = toggle_audio.id().clone();
     let id_audio_write: MenuId = toggle_audio_write.id().clone();
     let id_notif: MenuId = toggle_notif.id().clone();
+    let id_autostart: MenuId = toggle_autostart.id().clone();
     let id_qr: MenuId = show_qr.id().clone();
     let id_trust: MenuId = trust_address.id().clone();
     let id_unpair: MenuId = unpair.id().clone();
@@ -269,6 +386,7 @@ pub fn run_tray_loop(
     let update_tooltip = |st: &crate::state::AppState| {
         let _ = tray_icon.set_tooltip(Some(st.tooltip()));
         trust_address.set_enabled(st.unrecognized_mac.is_some());
+        network_menu.refresh(&st.adapters, st.preferred_adapter.as_deref());
     };
     {
         let st = state.blocking_read();
@@ -277,13 +395,18 @@ pub fn run_tray_loop(
 
     let size_item_for_slider = size_item.clone();
     let toggle_slider_popup = |toggle_if_open: bool| {
-        if let Some(existing) = *slider_hwnd.borrow() {
-            if toggle_if_open {
+        // Copy the handle out first: closing the window borrows the cell again.
+        let existing = *slider_hwnd.borrow();
+        match slider_action(existing, toggle_if_open) {
+            SliderAction::Open => {}
+            SliderAction::Close => {
                 close_active_slider(&slider_hwnd);
-            } else {
-                bring_size_slider_to_front(existing);
+                return;
             }
-            return;
+            SliderAction::BringToFront(hwnd) => {
+                bring_size_slider_to_front(hwnd);
+                return;
+            }
         }
         let initial_kb = state.blocking_read().max_image_kb;
         let state_for_change = state.clone();
@@ -350,6 +473,7 @@ pub fn run_tray_loop(
                     UiCommand::RefreshTrayStatus => {
                         let st = state.blocking_read();
                         update_tooltip(&st);
+                        toggle_autostart.set_checked(autostart::is_enabled());
                     }
                 }
             }
@@ -430,6 +554,27 @@ pub fn run_tray_loop(
                         st.prefs()
                     };
                     let _ = save_prefs(&prefs);
+                } else if event.id == id_autostart {
+                    let changed = autostart::set_enabled(toggle_autostart.is_checked());
+                    toggle_autostart.set_checked(autostart::is_enabled());
+                    if let Err(err) = changed {
+                        tracing::error!(error = %err, "Failed to change the startup entry");
+                        show_toast(
+                            "LanClip Startup Not Changed",
+                            "Windows did not accept the change to Start with Windows.",
+                            false,
+                        );
+                    }
+                } else if let Some(adapter) = network_menu.choice(&event.id) {
+                    let prefs = {
+                        let mut st = state.blocking_write();
+                        st.preferred_adapter = adapter;
+                        update_tooltip(&st);
+                        st.prefs()
+                    };
+                    let _ = save_prefs(&prefs);
+                    // Moves the server if needed, which also closes a QR code with the old address.
+                    net_service::wake();
                 } else if event.id == id_qr {
                     let is_pending =
                         matches!(state.blocking_read().pairing, PairingState::Pending(_));
@@ -523,22 +668,8 @@ pub fn run_tray_loop(
                     update_tooltip(&state.blocking_read());
                 } else if event.id == id_unpair {
                     close_active_qr(&qr_hwnd);
-                    let removed = unpair_device(&state, &sessions);
-                    let st = state.blocking_read();
-                    update_tooltip(&st);
-                    match removed {
-                        Ok(()) => st.notify_info(
-                            "LanClip Unpaired",
-                            "Paired device session wiped. Ready for a new QR pairing.",
-                        ),
-                        Err(err) => {
-                            tracing::error!(error = %err, "Failed to remove session.bin");
-                            st.notify_security_warning(
-                                "LanClip Unpair Incomplete",
-                                "The saved session could not be deleted and may return after a restart. Click Unpair Device again.",
-                            );
-                        }
-                    }
+                    unpair_from_tray(&state, &sessions);
+                    update_tooltip(&state.blocking_read());
                 } else if event.id == id_logs {
                     let opened = app_data_dir().and_then(|dir| {
                         std::process::Command::new("explorer.exe")
@@ -551,7 +682,7 @@ pub fn run_tray_loop(
                     }
                 } else if event.id == id_diagnostics {
                     let text = state.blocking_read().diagnostics();
-                    match write_text_to_clipboard(&text, true) {
+                    match write_clipboard(None, Some(&text), true, Patience::Quick) {
                         Ok(()) => show_toast(
                             "Diagnostics Copied",
                             "Paste them into a bug report. They hold no names, keys or content.",
@@ -591,6 +722,39 @@ pub fn run_tray_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slider_opens_closes_or_comes_to_the_front() {
+        let open = HWND(std::ptr::dangling_mut());
+        assert_eq!(slider_action(None, true), SliderAction::Open);
+        assert_eq!(slider_action(None, false), SliderAction::Open);
+        assert_eq!(slider_action(Some(open), true), SliderAction::Close);
+        assert_eq!(
+            slider_action(Some(open), false),
+            SliderAction::BringToFront(open)
+        );
+    }
+
+    #[test]
+    fn network_menu_marks_exactly_one_choice() {
+        let adapter = |id: &str, last| AdapterOption {
+            id: id.into(),
+            name: format!("{id} & co"),
+            ip: std::net::Ipv4Addr::new(192, 168, 1, last),
+        };
+        let adapters = [adapter("a", 1), adapter("b", 2), adapter("b", 3)];
+        let checked = |preferred| -> Vec<String> {
+            network_entries(&adapters, preferred)
+                .into_iter()
+                .filter(|e| e.checked)
+                .map(|e| e.label)
+                .collect()
+        };
+        assert_eq!(network_entries(&adapters, None).len(), 3);
+        assert_eq!(checked(None), ["Automatic"]);
+        assert_eq!(checked(Some("b")), ["b && co (192.168.1.2)"]);
+        assert_eq!(checked(Some("gone")), ["Chosen network is not connected"]);
+    }
 
     #[test]
     fn decodes_embedded_tray_png() {

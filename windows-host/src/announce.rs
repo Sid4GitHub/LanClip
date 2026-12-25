@@ -232,7 +232,12 @@ mod tests {
     #[test]
     #[ignore = "publishes an mDNS record on the LAN"]
     fn live_mdns_registration() {
-        let adapter = crate::network::select_lan_adapter(None).unwrap();
+        let adapter = crate::network::choose_adapter(
+            crate::network::list_lan_adapters().unwrap(),
+            None,
+            None,
+        )
+        .unwrap();
         let registration = Registration::publish(&Target {
             key: SessionKey::new([0x0D; 32]),
             ip: adapter.ip,

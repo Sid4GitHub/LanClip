@@ -37,7 +37,7 @@ class LanClipScreenTest {
                 onToggleCropCamera = {},
                 onToggleCropGallery = {},
                 onToggleHideFromScreenshots = {},
-                onConfirmCrop = { _, _, _ -> },
+                onConfirmCrop = {},
                 onCancelCrop = {},
                 onQrDecoded = {},
                 onQrInvalid = {},

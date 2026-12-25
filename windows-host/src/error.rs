@@ -48,6 +48,13 @@ pub enum AppError {
     #[error("Host is busy with another upload")]
     Busy,
 
+    #[error("Another program is using the PC clipboard")]
+    ClipboardBusy,
+
+    /// Nothing reached the clipboard, but the image is safe on the PC.
+    #[error("{}. The image was saved to Documents\\LanClip.", .0.public_message())]
+    SavedOnly(Box<AppError>),
+
     #[error("Invalid or oversized image payload: {0}")]
     InvalidImage(String),
 
@@ -88,6 +95,8 @@ impl AppError {
             AppError::TooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "TOO_LARGE"),
             AppError::UploadTimeout => (StatusCode::REQUEST_TIMEOUT, "UPLOAD_TIMEOUT"),
             AppError::Busy => (StatusCode::SERVICE_UNAVAILABLE, "BUSY"),
+            AppError::ClipboardBusy => (StatusCode::SERVICE_UNAVAILABLE, "CLIPBOARD_BUSY"),
+            AppError::SavedOnly(cause) => cause.status_and_code(),
             AppError::InvalidImage(_) => (StatusCode::BAD_REQUEST, "INVALID_IMAGE"),
             AppError::AudioDisabled => (StatusCode::FORBIDDEN, "AUDIO_DISABLED"),
             AppError::InvalidAudio(_) => (StatusCode::BAD_REQUEST, "INVALID_AUDIO"),
@@ -104,19 +113,33 @@ impl AppError {
     /// Status and JSON body. Used as is before authentication, and sealed after it.
     pub fn to_body(&self) -> (StatusCode, Vec<u8>) {
         let (status, code) = self.status_and_code();
-        // Internal details can name files or OS errors, so they stay in the log.
+        if let AppError::Internal(detail) = self.cause() {
+            tracing::error!(detail = %detail, "Internal host error");
+        }
         let message = match self {
-            AppError::Internal(detail) => {
-                tracing::error!(detail = %detail, "Internal host error");
-                "Internal host error".to_string()
-            }
-            other => other.to_string(),
+            AppError::SavedOnly(_) => self.to_string(),
+            other => other.public_message(),
         };
         let body = ErrorBody {
             error: code,
             message,
         };
         (status, serde_json::to_vec(&body).unwrap_or_default())
+    }
+
+    fn cause(&self) -> &AppError {
+        match self {
+            AppError::SavedOnly(cause) => cause.cause(),
+            other => other,
+        }
+    }
+
+    /// Internal details can name files or OS errors, so they stay in the log.
+    fn public_message(&self) -> String {
+        match self {
+            AppError::Internal(_) => "Internal host error".into(),
+            other => other.to_string(),
+        }
     }
 }
 
@@ -131,6 +154,20 @@ impl IntoResponse for AppError {
 mod tests {
     use super::*;
     use http_body_util::BodyExt;
+
+    #[test]
+    fn a_saved_image_keeps_the_error_code_and_says_where_it_is() {
+        let hidden = AppError::Internal("C:\\secret".into());
+        for (cause, code) in [
+            (AppError::ClipboardBusy, "CLIPBOARD_BUSY"),
+            (hidden, "INTERNAL_ERROR"),
+        ] {
+            let (_, body) = AppError::SavedOnly(Box::new(cause)).to_body();
+            let text = String::from_utf8(body).unwrap();
+            assert!(text.contains(code) && text.contains("saved to Documents"));
+            assert!(!text.contains("secret"));
+        }
+    }
 
     #[tokio::test]
     async fn internal_error_detail_is_not_sent_to_the_peer() {

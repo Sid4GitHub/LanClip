@@ -113,7 +113,7 @@ class CryptoProtocolTest {
     }
 
     @Test
-    fun parseQrRejectsExpiredOrNonPrivateIp() {
+    fun parseQrRejectsNonPrivateIpAndOnlyFlagsAnExpiredCode() {
         val b64 = Base64.getUrlEncoder().withoutPadding()
         val badIpJson = JSONObject().apply {
             put("v", 2)
@@ -141,9 +141,9 @@ class CryptoProtocolTest {
             put("exp", 500L)
         }.toString()
 
-        assertThrows(IllegalArgumentException::class.java) {
-            HybridKemHandshake.parseQrJson(expiredJson, nowUnixSeconds = 1000L)
-        }
+        // The phone's clock may be wrong, so the PC decides.
+        assertEquals(true, HybridKemHandshake.parseQrJson(expiredJson, nowUnixSeconds = 1000L).looksExpired)
+        assertEquals(false, HybridKemHandshake.parseQrJson(expiredJson, nowUnixSeconds = 500L).looksExpired)
     }
 
     @Test

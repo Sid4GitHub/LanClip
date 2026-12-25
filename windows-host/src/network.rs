@@ -14,8 +14,18 @@ use crate::state::MacResolver;
 const IF_OPER_STATUS_UP: IF_OPER_STATUS = IF_OPER_STATUS(1);
 const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
 
+/// An adapter as shown in the tray menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdapterOption {
+    pub id: String,
+    pub name: String,
+    pub ip: Ipv4Addr,
+}
+
 #[derive(Debug, Clone)]
 pub struct SelectedAdapter {
+    /// Windows' permanent ID (a GUID) for this adapter.
+    pub id: String,
     pub friendly_name: String,
     pub description: String,
     pub ip: Ipv4Addr,
@@ -105,8 +115,24 @@ unsafe fn pwstr_to_string(ptr: windows::core::PWSTR) -> String {
     ptr.to_string().unwrap_or_default()
 }
 
-/// Picks the best private LAN address, or keeps current if it is still usable.
-pub fn select_lan_adapter(current: Option<Ipv4Addr>) -> Result<SelectedAdapter> {
+/// The user's choice wins, then the address already in use, then the best looking one.
+pub fn choose_adapter(
+    candidates: Vec<SelectedAdapter>,
+    preferred: Option<&str>,
+    current: Option<Ipv4Addr>,
+) -> Option<SelectedAdapter> {
+    candidates.into_iter().min_by_key(|a| {
+        (
+            Some(a.id.as_str()) != preferred,
+            Some(a.ip) != current,
+            !a.has_gateway,
+            a.metric,
+        )
+    })
+}
+
+/// Every adapter with a usable private LAN address.
+pub fn list_lan_adapters() -> Result<Vec<SelectedAdapter>> {
     let mut out_len: u32 = 32 * 1024;
     let mut buf: Vec<u8>;
 
@@ -145,6 +171,7 @@ pub fn select_lan_adapter(current: Option<Ipv4Addr>) -> Result<SelectedAdapter> 
             continue;
         }
 
+        let id = unsafe { adapter.AdapterName.to_string() }.unwrap_or_default();
         let friendly = unsafe { pwstr_to_string(adapter.FriendlyName) };
         let desc = unsafe { pwstr_to_string(adapter.Description) };
         if is_virtual_or_vpn_name(&friendly) || is_virtual_or_vpn_name(&desc) {
@@ -183,6 +210,7 @@ pub fn select_lan_adapter(current: Option<Ipv4Addr>) -> Result<SelectedAdapter> 
             }
             let prefix_len = unicast.OnLinkPrefixLength;
             candidates.push(SelectedAdapter {
+                id: id.clone(),
                 friendly_name: friendly.clone(),
                 description: desc.clone(),
                 ip,
@@ -195,11 +223,7 @@ pub fn select_lan_adapter(current: Option<Ipv4Addr>) -> Result<SelectedAdapter> 
         }
     }
 
-    candidates.sort_by_key(|a| (Some(a.ip) != current, !a.has_gateway, a.metric));
-    candidates
-        .into_iter()
-        .next()
-        .ok_or_else(|| anyhow!("No active private RFC 1918 IPv4 LAN adapter found"))
+    Ok(candidates)
 }
 
 pub struct WindowsMacResolver;
@@ -249,6 +273,39 @@ mod tests {
             Ipv4Addr::new(192, 168, 1, 42),
             mask24
         ));
+    }
+
+    #[test]
+    fn adapter_choice_prefers_the_user_then_the_current_address() {
+        let adapter = |id: &str, last: u8, has_gateway, metric| SelectedAdapter {
+            id: id.into(),
+            friendly_name: id.into(),
+            description: id.into(),
+            ip: Ipv4Addr::new(192, 168, 1, last),
+            netmask: prefix_to_netmask(24),
+            prefix_len: 24,
+            has_gateway,
+            metric,
+            interface_index: 1,
+        };
+        let all = || {
+            vec![
+                adapter("usb", 1, false, 5),
+                adapter("wifi", 2, true, 50),
+                adapter("lan", 3, true, 25),
+            ]
+        };
+        let pick = |preferred: Option<&str>, current: Option<u8>| {
+            let current = current.map(|last| Ipv4Addr::new(192, 168, 1, last));
+            choose_adapter(all(), preferred, current).unwrap().id
+        };
+        assert_eq!(pick(None, None), "lan");
+        assert_eq!(pick(None, Some(2)), "wifi");
+        assert_eq!(pick(Some("usb"), Some(2)), "usb");
+        // A missing choice falls back to automatic selection.
+        assert_eq!(pick(Some("gone"), None), "lan");
+        assert_eq!(pick(Some("gone"), Some(2)), "wifi");
+        assert!(choose_adapter(vec![], Some("usb"), None).is_none());
     }
 
     #[test]

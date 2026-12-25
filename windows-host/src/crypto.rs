@@ -29,6 +29,9 @@ pub const FLAG_WEBP: u8 = 0x02;
 pub const FLAG_PING: u8 = 0x04;
 pub const FLAG_AUDIO_WAV: u8 = 0x08;
 pub const FLAG_BUNDLE_MEDIA: u8 = 0x10;
+/// Separate from [`FLAG_PING`]: the URL is not authenticated, so a captured ping could otherwise be
+/// sent to the unpair route.
+pub const FLAG_UNPAIR: u8 = 0x20;
 
 pub const SID_LEN: usize = 16;
 pub const X25519_KEY_LEN: usize = 32;
@@ -334,9 +337,9 @@ pub fn parse_lclp_prefix(body: &[u8], allowed_flags_mask: u8) -> Result<LclpHead
             "CiphertextLen smaller than GCM tag".into(),
         ));
     }
-    if flags == FLAG_PING && ciphertext_len as usize != GCM_TAG_LEN {
+    if matches!(flags, FLAG_PING | FLAG_UNPAIR) && ciphertext_len as usize != GCM_TAG_LEN {
         return Err(AppError::BadRequest(
-            "PING frame must contain zero plaintext bytes".into(),
+            "PING and UNPAIR frames must contain zero plaintext bytes".into(),
         ));
     }
 

@@ -11,8 +11,14 @@ use image::{
     DynamicImage, GenericImageView, ImageFormat, ImageReader, Limits, RgbImage, RgbaImage,
 };
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
+use windows::Win32::Foundation::{
+    CloseHandle, GlobalFree, ERROR_ACCESS_DENIED, HANDLE, HGLOBAL, HWND,
+};
 use windows::Win32::Graphics::Gdi::{BITMAPINFOHEADER, BI_RGB};
+use windows::Win32::Security::{
+    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel,
+    TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
@@ -22,11 +28,18 @@ use windows::Win32::System::Memory::{
 };
 use windows::Win32::System::Ole::{CF_DIB, CF_UNICODETEXT};
 use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
     KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{FOLDERID_Documents, SHGetKnownFolderPath, KF_FLAG_CREATE};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DestroyWindow, GetForegroundWindow, GetWindowThreadProcessId, HWND_MESSAGE,
+    WINDOW_EX_STYLE, WINDOW_STYLE,
+};
 
 use zeroize::{Zeroize, Zeroizing};
 
@@ -37,11 +50,24 @@ const MAX_IMAGE_DIM: u32 = 4096;
 const MIN_RESIZE_EDGE: u32 = 320;
 // 4096x4096 RGBA alone is 64 MiB; 128 MiB leaves clean headroom for decoder scratch buffers.
 const MAX_DECODE_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
-const CLIPBOARD_OPEN_ATTEMPTS: usize = 5;
-const CLIPBOARD_RETRY_DELAY: Duration = Duration::from_millis(10);
-const PASTE_SETTLE_DELAY: Duration = Duration::from_millis(60);
-const DUAL_PASTE_SETTLE_DELAY: Duration = Duration::from_millis(100);
-const INTER_PASTE_DELAY: Duration = Duration::from_millis(350);
+
+/// How long to wait while another program holds the clipboard.
+#[derive(Clone, Copy)]
+pub enum Patience {
+    /// For the tray thread, which must not freeze.
+    Quick,
+    /// For deliveries: about one second in total.
+    Delivery,
+}
+
+impl Patience {
+    fn waits_ms(self) -> &'static [u64] {
+        match self {
+            Self::Quick => &[10, 10, 10, 10],
+            Self::Delivery => &[10, 20, 40, 80, 160, 320, 370],
+        }
+    }
+}
 
 pub fn target_max_edge_for_kb(max_kb: u32) -> u32 {
     let clamped = max_kb.clamp(50, 2900);
@@ -182,12 +208,54 @@ pub fn save_validated_image_to_dir(
     ))
 }
 
-struct ClipboardGuard;
+/// Owns the open clipboard. Windows wants a real owner window, and it must belong to this thread.
+struct ClipboardGuard {
+    owner: Option<HWND>,
+}
+
+impl ClipboardGuard {
+    fn open(patience: Patience) -> Result<Self, AppError> {
+        unsafe {
+            let owner = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                PCWSTR::null(),
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                None,
+                None,
+                None,
+            )
+            .inspect_err(|e| tracing::warn!(error = %e, "Opening the clipboard without an owner"))
+            .ok();
+            let open = || OpenClipboard(owner.unwrap_or_default()).is_ok();
+            let opened = open()
+                || patience.waits_ms().iter().any(|&wait| {
+                    std::thread::sleep(Duration::from_millis(wait));
+                    open()
+                });
+            if opened {
+                return Ok(Self { owner });
+            }
+            if let Some(owner) = owner {
+                let _ = DestroyWindow(owner);
+            }
+            Err(AppError::ClipboardBusy)
+        }
+    }
+}
 
 impl Drop for ClipboardGuard {
     fn drop(&mut self) {
         unsafe {
             let _ = CloseClipboard();
+            if let Some(owner) = self.owner {
+                let _ = DestroyWindow(owner);
+            }
         }
     }
 }
@@ -400,17 +468,6 @@ unsafe fn alloc_global(data: &ClipData) -> Result<HGLOBAL> {
     let _ = GlobalUnlock(h_mem);
     Ok(h_mem)
 }
-unsafe fn open_clipboard_with_retry() -> Result<ClipboardGuard> {
-    for attempt in 0..CLIPBOARD_OPEN_ATTEMPTS {
-        if OpenClipboard(None).is_ok() {
-            return Ok(ClipboardGuard);
-        }
-        if attempt + 1 < CLIPBOARD_OPEN_ATTEMPTS {
-            std::thread::sleep(CLIPBOARD_RETRY_DELAY);
-        }
-    }
-    Err(anyhow!("OpenClipboard failed after retries"))
-}
 
 /// Formats that keep an entry out of Win+V history, cloud sync and clipboard monitors.
 /// The first two are read as a DWORD, where 0 means "no". The third only has to be present.
@@ -451,8 +508,14 @@ fn clipboard_entries<'a>(
 
 /// Replaces the clipboard in one transaction. If any format fails, the clipboard is left empty
 /// rather than holding content without its privacy formats.
-fn write_clipboard(dib: Option<&Dib>, text: Option<&str>, allow_history: bool) -> Result<()> {
-    let entries = clipboard_entries(dib, text, allow_history)?;
+pub fn write_clipboard(
+    dib: Option<&Dib>,
+    text: Option<&str>,
+    allow_history: bool,
+    patience: Patience,
+) -> Result<(), AppError> {
+    let internal = |e: anyhow::Error| AppError::Internal(e.to_string());
+    let entries = clipboard_entries(dib, text, allow_history).map_err(internal)?;
     let mut handles: Vec<(u32, HGLOBAL)> = Vec::with_capacity(entries.len());
     unsafe {
         let free = |handles: &[(u32, HGLOBAL)]| {
@@ -465,11 +528,11 @@ fn write_clipboard(dib: Option<&Dib>, text: Option<&str>, allow_history: bool) -
                 Ok(handle) => handles.push((*format, handle)),
                 Err(e) => {
                     free(&handles);
-                    return Err(e);
+                    return Err(internal(e));
                 }
             }
         }
-        let _guard = match open_clipboard_with_retry() {
+        let _guard = match ClipboardGuard::open(patience) {
             Ok(guard) => guard,
             Err(e) => {
                 free(&handles);
@@ -478,62 +541,71 @@ fn write_clipboard(dib: Option<&Dib>, text: Option<&str>, allow_history: bool) -
         };
         if let Err(e) = EmptyClipboard() {
             free(&handles);
-            return Err(anyhow!("EmptyClipboard failed: {e}"));
+            return Err(internal(anyhow!("EmptyClipboard failed: {e}")));
         }
         for (index, (format, handle)) in handles.iter().enumerate() {
             // On success Windows owns the memory; the rest is still ours to free.
             if let Err(e) = SetClipboardData(*format, HANDLE(handle.0)) {
                 free(&handles[index..]);
                 let _ = EmptyClipboard();
-                return Err(anyhow!("SetClipboardData({format}) failed: {e}"));
+                return Err(internal(anyhow!("SetClipboardData({format}) failed: {e}")));
             }
         }
     }
     Ok(())
 }
 
-pub fn write_dib_to_clipboard(dib: &Dib, allow_history: bool) -> Result<()> {
-    write_clipboard(Some(dib), None, allow_history)
+/// The window that would receive a paste, as a plain number so it can cross threads.
+pub fn foreground_window() -> isize {
+    unsafe { GetForegroundWindow().0 as isize }
 }
 
-pub fn write_text_to_clipboard(text: &str, allow_history: bool) -> Result<()> {
-    write_clipboard(None, Some(text), allow_history)
+/// Closes a process or token handle.
+struct OwnedHandle(HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
 }
 
-pub fn write_dib_and_text_to_clipboard(dib: &Dib, text: &str, allow_history: bool) -> Result<()> {
-    write_clipboard(Some(dib), Some(text), allow_history)
+unsafe fn integrity_level(process: HANDLE) -> windows::core::Result<u32> {
+    let mut token = HANDLE::default();
+    OpenProcessToken(process, TOKEN_QUERY, &mut token)?;
+    let token = OwnedHandle(token);
+    // u64 keeps the buffer aligned for the structure and the SID behind it.
+    let mut buf = [0u64; 16];
+    let mut len = 0;
+    GetTokenInformation(
+        token.0,
+        TokenIntegrityLevel,
+        Some(buf.as_mut_ptr().cast()),
+        std::mem::size_of_val(&buf) as u32,
+        &mut len,
+    )?;
+    let sid = (*buf.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
+    let last = u32::from(*GetSidSubAuthorityCount(sid)).saturating_sub(1);
+    Ok(*GetSidSubAuthority(sid, last))
 }
 
-/// Delivers both image and transcribed text:
-/// - Copy Only: atomic dual-format (`CF_DIB` + `CF_UNICODETEXT`) clipboard transaction.
-/// - Copy & Auto-Paste: pastes image first (`CF_DIB` + `Ctrl+V`), waits 350ms for Chromium/Electron
-///   attachment, then pastes text (`CF_UNICODETEXT` + `Ctrl+V`). Falls back cleanly on UIPI block.
-pub fn deliver_image_and_text(
-    dib: &Dib,
-    text: &str,
-    auto_paste: bool,
-    allow_history: bool,
-) -> Result<(bool, Option<&'static str>)> {
-    if !auto_paste {
-        write_dib_and_text_to_clipboard(dib, text, allow_history)?;
-        return Ok((false, None));
+/// True if the front window belongs to a program with more rights than LanClip. SendInput reports
+/// success there although Windows drops the keys. Unknown errors count as "no".
+pub fn foreground_is_elevated() -> bool {
+    unsafe {
+        let mut pid = 0;
+        if GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid)) == 0 {
+            return false;
+        }
+        let theirs = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+            .map(OwnedHandle)
+            .and_then(|process| integrity_level(process.0));
+        match theirs {
+            Ok(theirs) => integrity_level(GetCurrentProcess()).is_ok_and(|own| theirs > own),
+            Err(err) => err.code() == ERROR_ACCESS_DENIED.to_hresult(),
+        }
     }
-
-    write_dib_to_clipboard(dib, allow_history)?;
-    if let Err(err) = inject_ctrl_v_with_delay(DUAL_PASTE_SETTLE_DELAY) {
-        tracing::warn!(error = %err, "Pass-1 image Ctrl+V failed; falling back to dual clipboard copy");
-        let _ = write_dib_and_text_to_clipboard(dib, text, allow_history);
-        return Ok((false, Some("Auto-paste blocked — image & text copied")));
-    }
-
-    std::thread::sleep(INTER_PASTE_DELAY);
-    write_text_to_clipboard(text, allow_history)?;
-    if let Err(err) = inject_ctrl_v_with_delay(DUAL_PASTE_SETTLE_DELAY) {
-        tracing::warn!(error = %err, "Pass-2 text Ctrl+V failed; leaving text on clipboard");
-        return Ok((true, Some("Image pasted — press Ctrl+V for text")));
-    }
-
-    Ok((true, None))
 }
 
 fn keyboard_input(vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {
@@ -551,15 +623,9 @@ fn keyboard_input(vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {
     }
 }
 
-/// Waits for browser/Electron clipboard consumers to settle, releases stuck modifiers,
-/// and dispatches an atomic 4-event Ctrl+V sequence via Win32 SendInput.
-pub fn inject_ctrl_v() -> Result<()> {
-    inject_ctrl_v_with_delay(PASTE_SETTLE_DELAY)
-}
-
-pub fn inject_ctrl_v_with_delay(settle_delay: Duration) -> Result<()> {
-    std::thread::sleep(settle_delay);
-
+/// Releases stuck modifiers and sends one atomic Ctrl+V. The caller waits for clipboard readers to
+/// settle and checks the live settings first.
+pub fn send_ctrl_v() -> Result<()> {
     let mut events: Vec<INPUT> = Vec::with_capacity(8);
     unsafe {
         for vk in [VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN] {
@@ -687,6 +753,36 @@ mod tests {
         assert_eq!(units, vec![0x0048, 0x0069, 0xD83D, 0xDE00, 0x0000]);
 
         assert_eq!(encode_utf16_nul(""), vec![0u8, 0u8]);
+    }
+
+    #[test]
+    #[ignore = "replaces the real clipboard; run with -- --ignored"]
+    fn a_busy_clipboard_is_waited_for_and_then_reported() {
+        let hold = |ms: u64| {
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            let holder = std::thread::spawn(move || {
+                let _guard = ClipboardGuard::open(Patience::Delivery).unwrap();
+                ready_tx.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(ms));
+            });
+            ready_rx.recv().unwrap();
+            holder
+        };
+        let holder = hold(500);
+        write_clipboard(None, Some("waited"), false, Patience::Delivery).unwrap();
+        holder.join().unwrap();
+
+        let holder = hold(2500);
+        let result = write_clipboard(None, Some("late"), false, Patience::Delivery);
+        assert!(matches!(result, Err(AppError::ClipboardBusy)));
+        holder.join().unwrap();
+    }
+
+    #[test]
+    fn a_process_can_read_its_own_integrity_level() {
+        // Low is 0x1000 and system is 0x4000.
+        let level = unsafe { integrity_level(GetCurrentProcess()) }.unwrap();
+        assert!((0x1000..=0x4000).contains(&level), "{level:#x}");
     }
 
     #[test]

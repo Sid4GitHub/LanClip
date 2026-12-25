@@ -50,6 +50,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -139,6 +140,9 @@ fun CropImageScreen(
     audioAmplitude: Float,
     recordedAudioBytes: Int,
     isSending: Boolean,
+    status: ConnectionStatus,
+    micPermissionDenied: Boolean,
+    cameraPermissionDenied: Boolean,
     feedbackMessage: String?,
     onStartRecording: () -> Unit,
     onStopRecording: () -> Unit,
@@ -147,8 +151,10 @@ fun CropImageScreen(
     isPaperColorActive: Boolean = false,
     customColorsArgb: List<Int> = emptyList(),
     onSelectBrushColor: (Int, Boolean, List<Int>) -> Unit = { _, _, _ -> },
-    onConfirmCrop: (NormalizedCropRect, Int, List<BrushStroke>) -> Unit,
+    onConfirmCrop: () -> Unit,
     onCancelCrop: () -> Unit,
+    onOpenQrScan: () -> Unit,
+    onOpenAppSettings: () -> Unit,
 ) {
     // Keep display awake during voice note recording so screen timeout doesn't kill AudioRecord.
     val view = LocalView.current
@@ -166,10 +172,12 @@ fun CropImageScreen(
     val isAudioOnly = bitmap == null
     val hasRecordedAudio = recordedAudioBytes > 0
 
-    var cropRect by remember(pendingCrop.id) { mutableStateOf(NormalizedCropRect.FULL) }
-    var rotationDegrees by remember(pendingCrop.id) { mutableIntStateOf(0) }
-    var strokes by remember(pendingCrop.id) { mutableStateOf<List<BrushStroke>>(emptyList()) }
-    var undoStack by remember(pendingCrop.id) { mutableStateOf<List<CropEditSnapshot>>(emptyList()) }
+    // Held by the view model, so a theme or font change does not erase the edits.
+    val editor = pendingCrop.editor
+    var cropRect by editor::cropRect
+    var rotationDegrees by editor::rotationDegrees
+    var strokes by editor::strokes
+    var undoStack by editor::undoStack
 
     // Brush always starts disabled on every newly opened photo; last selected color comes from props.
     var isBrushMode by remember(pendingCrop.id) { mutableStateOf(false) }
@@ -204,6 +212,11 @@ fun CropImageScreen(
     val canReset = (!cropRect.isFull) || (rotationDegrees != 0) || strokes.isNotEmpty()
     val showCropControls = bitmap != null && (!audioEnabled || cropEnabled)
 
+    val delivery = pendingCrop.delivery
+    val needsRetry = pendingCrop.needsRetry
+    var confirmDiscard by remember(pendingCrop.id) { mutableStateOf(false) }
+    val requestClose = { if (needsRetry) confirmDiscard = true else onCancelCrop() }
+
     BackHandler(enabled = !isSending) {
         when {
             samplerMode != BrushSamplerMode.NONE -> {
@@ -217,8 +230,27 @@ fun CropImageScreen(
                 zoomScale = BrushGeometry.MIN_ZOOM
                 panOffset = Offset.Zero
             }
-            else -> onCancelCrop()
+            else -> requestClose()
         }
+    }
+
+    if (confirmDiscard) {
+        AlertDialog(
+            onDismissRequest = { confirmDiscard = false },
+            title = { Text("Discard this item?") },
+            text = { Text("It was not confirmed by your PC. Discarding removes it from this phone.") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmDiscard = false
+                        onCancelCrop()
+                    },
+                ) { Text("Discard") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDiscard = false }) { Text("Keep") }
+            },
+        )
     }
 
     val density = LocalDensity.current
@@ -255,7 +287,7 @@ fun CropImageScreen(
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 FilledTonalIconButton(
-                    onClick = onCancelCrop,
+                    onClick = requestClose,
                     enabled = !isSending,
                     colors = IconButtonDefaults.filledTonalIconButtonColors(
                         containerColor = Color(0xFF1E293B),
@@ -932,7 +964,39 @@ fun CropImageScreen(
             modifier = Modifier.fillMaxWidth(),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            if (feedbackMessage != null) {
+            val failureMessage = when {
+                isSending -> null
+                delivery is ItemDelivery.Failed -> delivery.message
+                delivery == ItemDelivery.Unconfirmed -> "Sent, but the PC did not confirm — check your PC"
+                else -> null
+            }
+            if (failureMessage != null) {
+                DeliveryFailureCard(
+                    message = failureMessage,
+                    status = status,
+                    onOpenQrScan = onOpenQrScan,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 8.dp),
+                )
+            }
+            val canScanQr = status is ConnectionStatus.SessionExpired || status is ConnectionStatus.Unpaired
+            val missingPermission = when {
+                cameraPermissionDenied && canScanQr -> "Camera permission is off"
+                micPermissionDenied && (audioEnabled || isAudioOnly) -> "Microphone permission is off"
+                else -> null
+            }
+            if (missingPermission != null) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = missingPermission,
+                        color = Color(0xFFFBBF24),
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    TextButton(onClick = onOpenAppSettings) { Text("Open Settings") }
+                }
+            }
+            if (feedbackMessage != null && feedbackMessage != failureMessage) {
                 Text(
                     text = feedbackMessage,
                     color = Color(0xFFFBBF24),
@@ -1180,7 +1244,7 @@ fun CropImageScreen(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 FilledTonalButton(
-                    onClick = onCancelCrop,
+                    onClick = requestClose,
                     enabled = !isSending,
                     shape = RoundedCornerShape(28.dp),
                     colors = ButtonDefaults.filledTonalButtonColors(
@@ -1193,11 +1257,14 @@ fun CropImageScreen(
                 ) {
                     Icon(imageVector = Icons.Rounded.Close, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text(text = "Cancel", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        text = if (needsRetry) "Discard" else "Cancel",
+                        style = MaterialTheme.typography.titleMedium,
+                    )
                 }
 
                 Button(
-                    onClick = { onConfirmCrop(cropRect, rotationDegrees, strokes) },
+                    onClick = onConfirmCrop,
                     enabled = canSend,
                     shape = RoundedCornerShape(28.dp),
                     colors = ButtonDefaults.buttonColors(
@@ -1217,13 +1284,55 @@ fun CropImageScreen(
                             strokeWidth = 2.5.dp,
                         )
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text(text = "Sending...", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            text = when (delivery) {
+                                ItemDelivery.Sending -> "Sending..."
+                                ItemDelivery.Queued -> "Waiting..."
+                                else -> "Checking PC..."
+                            },
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
                     } else {
                         Icon(imageVector = Icons.AutoMirrored.Rounded.Send, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text(text = "Send to PC", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            text = if (needsRetry) "Retry" else "Send to PC",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
                     }
                 }
+            }
+        }
+    }
+}
+
+/** Why the last send failed, and the way out if the pairing is the problem. */
+@Composable
+private fun DeliveryFailureCard(
+    message: String,
+    status: ConnectionStatus,
+    onOpenQrScan: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        color = Color(0xFF451A03),
+        shape = RoundedCornerShape(14.dp),
+        modifier = modifier,
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = if (status is ConnectionStatus.Pairing) "Pairing with ${status.host}..." else message,
+                color = Color(0xFFFDE68A),
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.weight(1f),
+            )
+            if (status is ConnectionStatus.SessionExpired || status is ConnectionStatus.Unpaired) {
+                TextButton(onClick = onOpenQrScan) { Text("Scan QR") }
             }
         }
     }

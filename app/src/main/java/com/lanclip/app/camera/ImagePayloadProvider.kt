@@ -27,6 +27,10 @@ class CapturedRawFrame(
     fun wipe() {
         Arrays.fill(jpegBytes, 0.toByte())
     }
+
+    /** An independent copy that can be wiped on its own. */
+    fun copy(): CapturedRawFrame =
+        CapturedRawFrame(jpegBytes.copyOf(), rotationDegrees, cropRect, proxyWidth, proxyHeight)
 }
 
 /**

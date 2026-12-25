@@ -4,11 +4,15 @@ import com.lanclip.app.crypto.FrameCipher
 import com.lanclip.app.crypto.HybridKemHandshake
 import com.lanclip.app.crypto.SessionVault
 import com.lanclip.app.network.Endpoint
+import com.lanclip.app.network.HostErrorKind
 import com.lanclip.app.network.ImageSendResult
 import com.lanclip.app.network.LanClipClient
 import com.lanclip.app.network.PingResult
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
@@ -62,7 +66,11 @@ class HostInteropTest {
         for (bytes in listOf(photo, damaged)) {
             val (session, seq) = vault.allocate()!!
             val sent = client.sendMedia(network, session, seq, FrameCipher.FLAG_JPEG, bytes)
-            assertEquals("copied", (sent as ImageSendResult.Success).status)
+            sent as ImageSendResult.Success
+            assertEquals("copied", sent.status)
+            assertEquals("copied", sent.imageStatus)
+            assertEquals("copy_only", sent.mode)
+            assertEquals(true, sent.audioEnabled)
         }
 
         // Into the next epoch, where both sides must have moved to new keys.
@@ -70,10 +78,20 @@ class HostInteropTest {
         while (last.second < 300L) last = vault.allocate()!!
         assertTrue(client.ping(network, last.first, last.second) is PingResult.Connected)
         // A used number is refused, and the refusal is not mistaken for the PC's own answer.
-        assertEquals(PingResult.Unreachable, client.ping(network, last.first, last.second))
+        assertEquals(
+            PingResult.HostError(HostErrorKind.REPLAY_REJECTED),
+            client.ping(network, last.first, last.second),
+        )
 
-        client.shutdown()
         File(dir, "done").writeText("ok")
+        // The host checks the pairing before it is removed.
+        withTimeout(30_000L) {
+            while (!File(dir, "checked").exists()) delay(50L)
+        }
+        val (session, seq) = vault.allocate()!!
+        assertTrue(client.unpair(network, session, seq))
+        assertFalse(client.unpair(network, session, seq + 1L))
+        client.shutdown()
         Unit
     }
 }

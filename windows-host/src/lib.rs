@@ -2,9 +2,11 @@
 
 pub mod announce;
 pub mod audio;
+pub mod autostart;
 pub mod clipboard;
 pub mod crypto;
 pub mod deliveries;
+pub mod delivery;
 pub mod error;
 pub mod groq_client;
 pub mod limits;

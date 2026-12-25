@@ -29,6 +29,8 @@ data class PairingQrData(
     val pkX25519Server: ByteArray,
     val ekKemServer: ByteArray,
     val expiresUnix: Long,
+    /** Expired by this phone's clock. Only a hint: the PC enforces the limit with its own clock. */
+    val looksExpired: Boolean = false,
 )
 
 class PreparedHandshake(
@@ -76,7 +78,6 @@ object HybridKemHandshake {
         Rfc1918Validator.requireRfc1918(ip, port)
 
         val exp = obj.getLong("exp")
-        require(exp >= nowUnixSeconds) { "Pairing QR code has expired" }
 
         val decoder = Base64.getUrlDecoder()
         val sid = decoder.decode(obj.getString("sid"))
@@ -96,6 +97,7 @@ object HybridKemHandshake {
             pkX25519Server = x25519,
             ekKemServer = kem,
             expiresUnix = exp,
+            looksExpired = exp < nowUnixSeconds,
         )
     }
 

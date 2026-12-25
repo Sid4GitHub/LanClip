@@ -27,7 +27,7 @@ LanClip is a local-first, post-quantum-encrypted LAN camera, crop/whitener, and 
   - Android records 16 kHz mono 16-bit PCM (`0.15s–120s`, chunked `16 KiB` RAM buffers, zeroed on stop/lock) for **Voice Note** (audio-only) or **Review & Voice** (image + audio bundle).
   - Windows enforces a post-auth `AudioPolicyGate` (disabled by default) and is the only side that optionally calls Groq Whisper (`whisper-large-v3`, `language=en`) over TLS 1.2+ with public-only DNS filtering, silence trimming, and transcript sanitization.
 - **Windows Tray Host & Live Size Sync**:
-  - Lightweight Win32 tray binary with **Copy Only (Default)**, **Copy & Auto-Paste**, **Disabled**, **Image Size** flyout slider (`50 KB`–`2900 KB` or `Original`, synced live to Android), **Save Images to Documents\LanClip**, **Enable Audio Transcription (Groq)**, **Write Audio Text with Image**, **Allow Clipboard History** (off by default), **Enable Notifications**, **Show Pairing QR** (`120s` TTL), **Trust Phone's New Address**, **Unpair Device**, **Open Log Folder** and **Copy Diagnostics**.
+  - Lightweight Win32 tray binary with **Copy Only (Default)**, **Copy & Auto-Paste**, **Disabled**, **Image Size** flyout slider (`50 KB`–`2900 KB` or `Original`, synced live to Android), **Save Images to Documents\LanClip**, **Enable Audio Transcription (Groq)**, **Write Audio Text with Image**, **Allow Clipboard History** (off by default), **Enable Notifications**, **Start with Windows** (off by default), **Network** (automatic, or a fixed adapter), **Show Pairing QR** (`120s` TTL), **Trust Phone's New Address**, **Unpair Device**, **Open Log Folder** and **Copy Diagnostics**.
 - **Production Hardening**:
   - Zero Android runtime temp photo files, release log stripping (`CameraXConfig` `Log.ERROR` + R8 `keepRules`), single shared `OkHttpClient` pool, `2 MiB` rotating metadata-only Windows logs, and signed R8-optimized Android release builds.
 
@@ -139,6 +139,9 @@ It includes `install.ps1`, which installs the host for the current user, adds th
    - **Crop / Review & Voice:** Adjust the wide crop handles or `±90°` rotate, tap **Brush** to white out or mark up inside the crop-focused viewport (pinch to zoom, **Match Paper** / **`+`** picker, thickness slider, **Undo**), optionally attach a voice note, and tap **Send to PC**.
    - **Audio-only (Camera OFF, Audio ON):** Requests only `RECORD_AUDIO`, opens **Voice Note**, and sends encrypted audio for transcription.
 4. Use the Windows tray icon to switch modes (**Copy Only (Default)**, **Copy & Auto-Paste**, **Disabled**), adjust **Image Size** (`50 KB` – `Original`), toggle **Save Images to Documents\LanClip**, **Enable Audio Transcription (Groq)**, **Write Audio Text with Image**, **Enable Notifications**, or **Unpair Device**.
+5. If a send fails, the item stays on the phone until you tap **Retry** or **Discard**. Unsent items are kept in memory only, so closing the app deletes them.
+
+> **Start with Windows:** Task Manager can disable a startup app without removing its entry. If LanClip does not start although the menu item is ticked, check **Task Manager > Startup apps**.
 
 ---
 

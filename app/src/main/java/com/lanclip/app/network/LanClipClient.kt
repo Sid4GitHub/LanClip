@@ -42,6 +42,24 @@ data class HandshakeOutcome(
     val hello: HostHello,
 )
 
+/** An HTTP answer that carries no proof of who sent it. Only good for choosing a message. */
+enum class HostErrorKind(val message: String) {
+    BUSY("PC is busy — try again in a moment"),
+    RATE_LIMITED("PC refused too many attempts — try again in a minute"),
+    REPLAY_REJECTED("PC refused an outdated request — try again"),
+    OTHER("PC answered with an error — try again"),
+    ;
+
+    companion object {
+        fun of(httpCode: Int): HostErrorKind = when (httpCode) {
+            409 -> REPLAY_REJECTED
+            429 -> RATE_LIMITED
+            503 -> BUSY
+            else -> OTHER
+        }
+    }
+}
+
 sealed class PingResult {
     data class Connected(
         val hostMode: String,
@@ -55,6 +73,9 @@ sealed class PingResult {
     /** Something answered, but could not prove it is the paired PC. */
     data object Unverified : PingResult()
     data class Forbidden(val reason: String) : PingResult()
+    data class HostError(val kind: HostErrorKind) : PingResult()
+
+    /** No HTTP answer at all. */
     data object Unreachable : PingResult()
 }
 
@@ -63,6 +84,13 @@ sealed class ImageSendResult {
         val status: String,
         val maxImageKb: Int?,
         val audioStatus: String? = null,
+        /** Host settings after the delivery. Null from a 2.0.0 host, like everything below. */
+        val mode: String? = null,
+        val audioEnabled: Boolean? = null,
+        val audioWriteEnabled: Boolean? = null,
+        val imageStatus: String? = null,
+        val textStatus: String? = null,
+        val copyReason: String? = null,
     ) : ImageSendResult()
 
     /** Something answered, but could not prove it is the paired PC. */
@@ -71,6 +99,9 @@ sealed class ImageSendResult {
     /** The whole frame was sent, but no answer arrived. It may have been delivered. */
     data object Unconfirmed : ImageSendResult()
     data class Rejected(val message: String, val errorCode: String? = null) : ImageSendResult()
+    data class HostError(val kind: HostErrorKind) : ImageSendResult()
+
+    /** No HTTP answer, and the frame was not sent completely. */
     data object Unreachable : ImageSendResult()
 }
 
@@ -82,11 +113,16 @@ internal object ResponseReader {
     const val ROUTE_HANDSHAKE = "/v2/handshake"
     const val ROUTE_PING = "/v2/ping"
     const val ROUTE_IMAGE = "/v2/image"
+    const val ROUTE_UNPAIR = "/v2/unpair"
 
     fun ping(httpCode: Int, answer: ByteArray, session: PairedSession, seqNum: Long): PingResult {
         val verified = ResponseCipher.open(answer, session.keys.s2c, session.sid, seqNum, ROUTE_PING)
-            ?: return if (httpCode == 401) PingResult.Unverified else PingResult.Unreachable
-        val json = jsonOrNull(verified.body) ?: return PingResult.Unreachable
+            ?: return if (httpCode == 401) {
+                PingResult.Unverified
+            } else {
+                PingResult.HostError(HostErrorKind.of(httpCode))
+            }
+        val json = jsonOrNull(verified.body) ?: return PingResult.HostError(HostErrorKind.OTHER)
         if (verified.status != 200) {
             return PingResult.Forbidden(errorOf(json, "Rejected (${verified.status})").second)
         }
@@ -103,11 +139,12 @@ internal object ResponseReader {
         val verified = ResponseCipher.open(answer, session.keys.s2c, session.sid, seqNum, ROUTE_IMAGE)
             ?: return when (httpCode) {
                 401 -> ImageSendResult.Unverified
-                413 -> ImageSendResult.Rejected("File is too large")
-                429, 503 -> ImageSendResult.Rejected("PC is busy — try again in a minute")
-                else -> ImageSendResult.Unreachable
+                413 -> ImageSendResult.Rejected("File is too large", errorCode = "TOO_LARGE")
+                else -> ImageSendResult.HostError(HostErrorKind.of(httpCode))
             }
-        val json = jsonOrNull(verified.body) ?: return ImageSendResult.Unreachable
+        val json = jsonOrNull(verified.body) ?: return ImageSendResult.HostError(HostErrorKind.OTHER)
+        // The PC was unpaired while it worked on this item.
+        if (verified.status == 401) return ImageSendResult.Unverified
         if (verified.status != 200) {
             val (code, message) = errorOf(json, "Rejected (${verified.status})")
             return ImageSendResult.Rejected(message = message, errorCode = code)
@@ -115,13 +152,24 @@ internal object ResponseReader {
         return ImageSendResult.Success(
             status = json.optString("status", "copied"),
             maxImageKb = HybridKemHandshake.parseMaxImageKb(json),
-            audioStatus = if (json.isNull("audio_status")) {
-                null
-            } else {
-                json.optString("audio_status").ifBlank { null }
-            },
+            audioStatus = json.textOrNull("audio_status"),
+            mode = json.textOrNull("mode"),
+            audioEnabled = json.flagOrNull("audio_enabled"),
+            audioWriteEnabled = json.flagOrNull("audio_write_enabled"),
+            imageStatus = json.textOrNull("image_status"),
+            textStatus = json.textOrNull("text_status"),
+            copyReason = json.textOrNull("copy_reason"),
         )
     }
+
+    /** True only if the PC proved that it removed the pairing. */
+    fun unpaired(answer: ByteArray, session: PairedSession, seqNum: Long): Boolean =
+        ResponseCipher.open(answer, session.keys.s2c, session.sid, seqNum, ROUTE_UNPAIR)?.status == 200
+
+    private fun JSONObject.textOrNull(name: String): String? =
+        if (isNull(name)) null else optString(name).ifBlank { null }
+
+    private fun JSONObject.flagOrNull(name: String): Boolean? = if (isNull(name)) null else optBoolean(name)
 
     fun jsonOrNull(text: String): JSONObject? = runCatching { JSONObject(text) }.getOrNull()
 
@@ -141,30 +189,34 @@ private class SentListener : EventListener() {
     }
 }
 
+object DeliveryId {
+    private const val LEN = 16
+
+    fun random(): ByteArray = ByteArray(LEN).also { SecureRandom().nextBytes(it) }
+}
+
 /**
- * Delivers [bytes] under one random ID, trying once more if the first answer was lost. The PC answers
- * a repeated ID with the first result, so nothing is pasted twice. Wipes its own copy only.
+ * Delivers [bytes] under one ID, trying once more if the first answer was lost. The PC answers a
+ * repeated ID with the first result, so nothing is pasted twice. Wipes its own copy only.
  */
 internal suspend fun deliverOnce(
     bytes: ByteArray,
+    id: ByteArray = DeliveryId.random(),
     attempt: suspend (ByteArray) -> ImageSendResult?,
 ): ImageSendResult? {
-    val id = ByteArray(DELIVERY_ID_LEN).also { SecureRandom().nextBytes(it) }
     val tagged = id + bytes
     try {
         val first = attempt(tagged)
         if (first != ImageSendResult.Unconfirmed) return first
         // The first copy may have arrived, so a failed retry leaves the outcome unknown.
         return when (val second = attempt(tagged)) {
-            ImageSendResult.Unreachable -> ImageSendResult.Unconfirmed
+            ImageSendResult.Unreachable, is ImageSendResult.HostError -> ImageSendResult.Unconfirmed
             else -> second
         }
     } finally {
         Arrays.fill(tagged, 0.toByte())
     }
 }
-
-private const val DELIVERY_ID_LEN = 16
 
 /**
  * Runs [block] again once if the network failed. The PC may have accepted a request whose answer
@@ -190,6 +242,9 @@ interface HostLink {
         flag: Byte,
         plaintext: ByteArray,
     ): ImageSendResult
+
+    /** Asks the PC to forget this phone. False if it did not confirm, for any reason. */
+    suspend fun unpair(wifiNetwork: Network, session: PairedSession, seqNum: Long): Boolean
 
     fun resetConnectionPool()
     fun shutdown()
@@ -376,6 +431,28 @@ class LanClipClient(
             throw e
         } catch (_: Exception) {
             if (sent.bodySent) ImageSendResult.Unconfirmed else ImageSendResult.Unreachable
+        }
+    }
+
+    override suspend fun unpair(
+        wifiNetwork: Network,
+        session: PairedSession,
+        seqNum: Long,
+    ): Boolean = withContext(Dispatchers.IO) {
+        try {
+            val (_, answer) = post(
+                client = buildWifiClient(wifiNetwork, RequestTimeoutKind.PING),
+                route = ResponseReader.ROUTE_UNPAIR,
+                session = session,
+                seqNum = seqNum,
+                flag = FrameCipher.FLAG_UNPAIR,
+                plaintext = ByteArray(0),
+            )
+            ResponseReader.unpaired(answer, session, seqNum)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            false
         }
     }
 

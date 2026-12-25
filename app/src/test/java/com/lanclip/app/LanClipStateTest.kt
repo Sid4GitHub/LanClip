@@ -1,13 +1,15 @@
 package com.lanclip.app
 
+import com.lanclip.app.network.HostErrorKind
 import com.lanclip.app.network.ImageSendResult
 import com.lanclip.app.network.PingResult
 import com.lanclip.app.ui.CameraMode
 import com.lanclip.app.ui.ConnectionStatus
 import com.lanclip.app.ui.CropSource
 import com.lanclip.app.ui.LanClipStateTransitions
-import com.lanclip.app.ui.PendingCropState
 import com.lanclip.app.ui.LanClipUiState
+import com.lanclip.app.ui.PendingCropState
+import com.lanclip.app.ui.QueueStep
 import com.lanclip.app.ui.computeThreeByFourFramePx
 import com.lanclip.app.ui.isThreeByFourViewport
 import org.junit.Assert.assertEquals
@@ -102,7 +104,7 @@ class LanClipStateTest {
     }
 
     @Test
-    fun backgroundSendOutcomePreservesActiveCropUnlessSessionExpiredOrCropConfirm() {
+    fun onlyASuccessfulSendFromTheEditorClosesIt() {
         assertFalse(
             LanClipStateTransitions.shouldClearPendingCrop(
                 cropSourceForReturn = null,
@@ -121,12 +123,23 @@ class LanClipStateTest {
                 sendResult = ImageSendResult.Rejected("Disabled"),
             ),
         )
-        assertTrue(
-            LanClipStateTransitions.shouldClearPendingCrop(
-                cropSourceForReturn = null,
-                sendResult = ImageSendResult.Unverified,
-            ),
+        val failures = listOf(
+            ImageSendResult.Unverified,
+            ImageSendResult.Unreachable,
+            ImageSendResult.Unconfirmed,
+            ImageSendResult.Rejected("off", "DISABLED"),
+            ImageSendResult.HostError(HostErrorKind.BUSY),
         )
+        val item = PendingCropState(id = 1L, bitmap = null, source = CropSource.AUDIO_ONLY)
+        for (failure in failures) {
+            for (source in listOf(null, CropSource.CAMERA)) {
+                val after = LanClipStateTransitions.applySendResult(
+                    LanClipUiState(pendingCrop = item), "PC", failure, "snap", source,
+                )
+                assertTrue("$failure", after.pendingCrop === item)
+            }
+        }
+        assertTrue(LanClipStateTransitions.applyMissingSession(LanClipUiState(pendingCrop = item)).pendingCrop === item)
         assertTrue(
             LanClipStateTransitions.shouldClearPendingCrop(
                 cropSourceForReturn = CropSource.CAMERA,
@@ -149,7 +162,7 @@ class LanClipStateTest {
         assertEquals(CameraMode.CAPTURE, afterQueuedSuccess.cameraMode)
         assertTrue(afterQueuedSuccess.flashEnabled)
         assertEquals(400, afterQueuedSuccess.maxImageKb)
-        assertEquals("Pasted to PC", afterQueuedSuccess.feedbackMessage)
+        assertEquals("Paste sent to PC", afterQueuedSuccess.feedbackMessage)
         assertEquals(1L, afterQueuedSuccess.captureSuccessTick)
     }
 
@@ -393,7 +406,7 @@ class LanClipStateTest {
             summaryNoun = "snap",
             cropSourceForReturn = CropSource.CAMERA,
         )
-        assertEquals("Pasted image + text", transcribedBundle.feedbackMessage)
+        assertEquals("Paste sent: image + text", transcribedBundle.feedbackMessage)
 
         val transcribedAudioOnly = LanClipStateTransitions.applySendResult(
             state = base,
@@ -402,7 +415,7 @@ class LanClipStateTest {
             summaryNoun = "voice note",
             cropSourceForReturn = CropSource.AUDIO_ONLY,
         )
-        assertEquals("Copied voice text", transcribedAudioOnly.feedbackMessage)
+        assertEquals("Copied: voice text", transcribedAudioOnly.feedbackMessage)
 
         val ignoredBundle = LanClipStateTransitions.applySendResult(
             state = base,
@@ -431,6 +444,66 @@ class LanClipStateTest {
             cropSourceForReturn = CropSource.AUDIO_ONLY,
         )
         assertEquals("Audio transcription is disabled on PC", audioDisabled.feedbackMessage)
+    }
+
+    private fun afterSend(base: LanClipUiState, result: ImageSendResult) =
+        LanClipStateTransitions.applySendResult(base, "PC", result, "snap", CropSource.CAMERA)
+
+    @Test
+    fun aSendReportsTheRealHostSettings() {
+        val base = LanClipUiState(status = ConnectionStatus.Connected("PC", "auto_paste"), maxImageKb = 100)
+        // Back to Original.
+        assertNull(afterSend(base, ImageSendResult.Success("pasted", null)).maxImageKb)
+        // A 2.0.0 host does not say its mode, so a copy does not mean Copy Only.
+        val old = afterSend(base, ImageSendResult.Success("skipped", null, "silence"))
+        assertEquals(ConnectionStatus.Connected("PC", "auto_paste"), old.status)
+
+        val now = afterSend(
+            base,
+            ImageSendResult.Success("copied", null, mode = "copy_only", audioEnabled = true, audioWriteEnabled = true),
+        )
+        assertEquals(ConnectionStatus.Connected("PC", "copy_only"), now.status)
+        assertTrue(now.hostAudioEnabled && now.hostAudioWriteEnabled)
+        val off = afterSend(base, ImageSendResult.Success("copied", null, mode = "disabled"))
+        assertEquals(ConnectionStatus.Unreachable("PC", "DISABLED"), off.status)
+    }
+
+    @Test
+    fun partialAndCopyOnlyDeliveriesAreExplained() {
+        val base = LanClipUiState(status = ConnectionStatus.Connected("PC", "auto_paste"))
+        fun message(result: ImageSendResult.Success) = afterSend(base, result).feedbackMessage
+        assertEquals(
+            "Image pasted, text failed",
+            message(
+                ImageSendResult.Success("pasted", null, "transcribed", imageStatus = "pasted", textStatus = "failed"),
+            ),
+        )
+        assertEquals(
+            "Window changed — press Ctrl+V",
+            message(ImageSendResult.Success("copied", null, "transcribed", copyReason = "window_changed")),
+        )
+        assertTrue(message(ImageSendResult.Success("copied", null, copyReason = "elevated"))!!.contains("administrator"))
+    }
+
+    @Test
+    fun theQueueSkipsOnlyPhotosThatCanNeverBeSent() {
+        assertEquals(QueueStep.Continue, LanClipStateTransitions.queueStep(ImageSendResult.Success("copied", null)))
+        for (code in listOf("INVALID_IMAGE", "TOO_LARGE")) {
+            val step = LanClipStateTransitions.queueStep(ImageSendResult.Rejected("x", code))
+            assertTrue(code, step is QueueStep.Skip)
+        }
+        val pausing = listOf(
+            null,
+            ImageSendResult.Unreachable,
+            ImageSendResult.Unconfirmed,
+            ImageSendResult.Unverified,
+            ImageSendResult.Rejected("x", "CLIPBOARD_BUSY"),
+            ImageSendResult.Rejected("x", "DISABLED"),
+            ImageSendResult.Rejected("x", "INTERNAL_ERROR"),
+        ) + HostErrorKind.entries.map { ImageSendResult.HostError(it) }
+        for (result in pausing) {
+            assertEquals("$result", QueueStep.Pause, LanClipStateTransitions.queueStep(result))
+        }
     }
 
     @Test

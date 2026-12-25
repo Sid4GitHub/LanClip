@@ -48,8 +48,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.CheckCircle
@@ -63,6 +65,7 @@ import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -78,6 +81,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -112,11 +116,9 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Observer
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import com.lanclip.app.camera.BrushStroke
 import com.lanclip.app.camera.CameraXImagePayloadProvider
 import com.lanclip.app.camera.ImagePayloadProvider
 import com.lanclip.app.camera.MAX_CAPTURE_QUEUE_SIZE
-import com.lanclip.app.camera.NormalizedCropRect
 import com.lanclip.app.qr.QrPairingAnalyzer
 import java.util.Locale
 import java.util.concurrent.Executor
@@ -156,12 +158,17 @@ fun LanClipScreen(
     onStopRecording: () -> Unit = {},
     onDiscardRecording: () -> Unit = {},
     onSelectBrushColor: (Int, Boolean, List<Int>) -> Unit = { _, _, _ -> },
-    onConfirmCrop: (NormalizedCropRect, Int, List<BrushStroke>) -> Unit,
+    onConfirmCrop: () -> Unit,
     onCancelCrop: () -> Unit,
     onQrDecoded: (com.lanclip.app.crypto.PairingQrData) -> Unit,
     onQrInvalid: (String) -> Unit,
     onRefreshStatus: () -> Unit,
     onUnpair: () -> Unit,
+    onOpenAppSettings: () -> Unit = {},
+    onRetryUnsentPhotos: () -> Unit = {},
+    onDiscardUnsentPhotos: () -> Unit = {},
+    onReplaceWithShare: () -> Unit = {},
+    onKeepEditing: () -> Unit = {},
     captureExecutor: Executor = remember { Dispatchers.IO.asExecutor() },
 ) {
     val haptics = LocalHapticFeedback.current
@@ -172,10 +179,31 @@ fun LanClipScreen(
         }
     }
 
+    var confirmUnpair by remember { mutableStateOf(false) }
+    if (confirmUnpair) {
+        UnpairDialog(
+            hasUnsentItems = uiState.hasUnsentItems,
+            onConfirm = {
+                confirmUnpair = false
+                onUnpair()
+            },
+            onDismiss = { confirmUnpair = false },
+        )
+    }
+
     val pendingCrop = uiState.pendingCrop
+    if (pendingCrop != null && uiState.askToReplaceItem) {
+        ReplaceItemDialog(
+            canReplace = !uiState.isCapturing,
+            onReplace = onReplaceWithShare,
+            onKeepEditing = onKeepEditing,
+        )
+    }
+    // The scanner goes on top of an open item, so the user can pair again without losing it.
+    val showScanner = uiState.cameraMode == CameraMode.QR_SCAN && hasCameraPermission
     val isCaptureBlockedByDisconnect =
         uiState.cameraMode == CameraMode.CAPTURE && uiState.status !is ConnectionStatus.Connected
-    if (pendingCrop != null) {
+    if (pendingCrop != null && !showScanner) {
         CropImageScreen(
             pendingCrop = pendingCrop,
             audioEnabled = uiState.audioEnabled,
@@ -187,10 +215,17 @@ fun LanClipScreen(
             hostAudioEnabled = uiState.hostAudioEnabled,
             hostAudioWriteEnabled = uiState.hostAudioWriteEnabled,
             isRecordingAudio = uiState.isRecordingAudio,
-            audioDurationMs = uiState.audioDurationMs,
+            audioDurationMs = if (uiState.isRecordingAudio) {
+                uiState.audioDurationMs
+            } else {
+                pendingCrop.voiceNote?.durationMs ?: 0L
+            },
             audioAmplitude = uiState.audioAmplitude,
             recordedAudioBytes = uiState.recordedAudioBytes,
             isSending = uiState.isCapturing,
+            status = uiState.status,
+            micPermissionDenied = audioPermissionDenied && !hasAudioPermission,
+            cameraPermissionDenied = permissionDenied && !hasCameraPermission,
             feedbackMessage = uiState.feedbackMessage,
             onStartRecording = onStartRecording,
             onStopRecording = onStopRecording,
@@ -201,6 +236,8 @@ fun LanClipScreen(
             onSelectBrushColor = onSelectBrushColor,
             onConfirmCrop = onConfirmCrop,
             onCancelCrop = onCancelCrop,
+            onOpenQrScan = onOpenQrScan,
+            onOpenAppSettings = onOpenAppSettings,
         )
     } else if (uiState.cameraMode == CameraMode.OFF || isCaptureBlockedByDisconnect || !hasCameraPermission) {
         StandbyHomeContent(
@@ -217,7 +254,10 @@ fun LanClipScreen(
             onToggleCropGallery = onToggleCropGallery,
             onToggleHideFromScreenshots = onToggleHideFromScreenshots,
             onRefreshStatus = onRefreshStatus,
-            onUnpair = onUnpair,
+            onUnpair = { confirmUnpair = true },
+            onOpenAppSettings = onOpenAppSettings,
+            onRetryUnsentPhotos = onRetryUnsentPhotos,
+            onDiscardUnsentPhotos = onDiscardUnsentPhotos,
         )
     } else {
         ActiveCameraContent(
@@ -232,8 +272,74 @@ fun LanClipScreen(
             onCapture = onCapture,
             onQrDecoded = onQrDecoded,
             onQrInvalid = onQrInvalid,
-            onUnpair = onUnpair,
+            onUnpair = { confirmUnpair = true },
+            onRetryUnsentPhotos = onRetryUnsentPhotos,
+            onDiscardUnsentPhotos = onDiscardUnsentPhotos,
         )
+    }
+}
+
+@Composable
+private fun UnpairDialog(hasUnsentItems: Boolean, onConfirm: () -> Unit, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Unpair from your PC?") },
+        text = {
+            Text(
+                if (hasUnsentItems) {
+                    "You will need to scan a new QR code to connect again. Items that were not sent yet will be deleted."
+                } else {
+                    "You will need to scan a new QR code to connect again."
+                },
+            )
+        },
+        confirmButton = { TextButton(onClick = onConfirm) { Text("Unpair") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
+}
+
+@Composable
+private fun ReplaceItemDialog(canReplace: Boolean, onReplace: () -> Unit, onKeepEditing: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onKeepEditing,
+        title = { Text("Open the shared image?") },
+        text = {
+            Text(
+                "Replace deletes the item you are editing. If you keep editing, the shared image opens " +
+                    "when you are done.",
+            )
+        },
+        confirmButton = {
+            TextButton(onClick = onReplace, enabled = canReplace) { Text("Replace") }
+        },
+        dismissButton = { TextButton(onClick = onKeepEditing) { Text("Keep editing") } },
+    )
+}
+
+/** Photos that wait for the user after a failed send. Shown on the home and camera screens. */
+@Composable
+internal fun UnsentPhotosBanner(
+    count: Int,
+    canRetry: Boolean,
+    onRetry: () -> Unit,
+    onDiscard: () -> Unit,
+) {
+    Surface(
+        color = Color(0xE6451A03),
+        shape = RoundedCornerShape(20.dp),
+    ) {
+        Row(
+            modifier = Modifier.padding(start = 16.dp, end = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = if (count == 1) "1 photo not sent" else "$count photos not sent",
+                color = Color(0xFFFDE68A),
+                style = MaterialTheme.typography.labelLarge,
+            )
+            TextButton(onClick = onRetry, enabled = canRetry) { Text("Retry") }
+            TextButton(onClick = onDiscard) { Text("Discard") }
+        }
     }
 }
 
@@ -253,10 +359,14 @@ private fun StandbyHomeContent(
     onToggleHideFromScreenshots: (Boolean) -> Unit,
     onRefreshStatus: () -> Unit,
     onUnpair: () -> Unit,
+    onOpenAppSettings: () -> Unit,
+    onRetryUnsentPhotos: () -> Unit,
+    onDiscardUnsentPhotos: () -> Unit,
 ) {
     val status = uiState.status
     val isConnected = status is ConnectionStatus.Connected
-    val canRetry = status is ConnectionStatus.Unreachable || status is ConnectionStatus.SessionExpired
+    val canRetry = status is ConnectionStatus.Unreachable || status is ConnectionStatus.SessionExpired ||
+        status is ConnectionStatus.HostProblem
     val showUnpair = status !is ConnectionStatus.Unpaired && status !is ConnectionStatus.Checking
     var showSettingsSheet by remember { mutableStateOf(false) }
 
@@ -359,6 +469,7 @@ private fun StandbyHomeContent(
                         },
                     )
                     is ConnectionStatus.Unreachable,
+                    is ConnectionStatus.HostProblem,
                     is ConnectionStatus.SessionExpired -> Triple(
                         Color(0xFF451A03),
                         Color(0xFFFBBF24),
@@ -404,6 +515,7 @@ private fun StandbyHomeContent(
                     } else {
                         "PC Unreachable"
                     }
+                    is ConnectionStatus.HostProblem -> "PC Reported a Problem"
                     is ConnectionStatus.Pairing -> "Pairing with ${status.host}..."
                     ConnectionStatus.Checking -> "Checking Connection..."
                     ConnectionStatus.Unpaired -> "Pair with Windows PC"
@@ -447,6 +559,7 @@ private fun StandbyHomeContent(
                     } else {
                         "Could not reach ${status.host} (${status.reason}). Check private Wi-Fi or re-scan QR."
                     }
+                    is ConnectionStatus.HostProblem -> "${status.kind.message}."
                     is ConnectionStatus.Pairing -> {
                         "Verifying post-quantum keys over local Wi-Fi..."
                     }
@@ -505,13 +618,16 @@ private fun StandbyHomeContent(
                             else ->
                                 "Camera permission is required to scan QR codes and snap photos."
                         }
-                        Text(
-                            text = permText,
-                            color = Color(0xFFFDE68A),
-                            style = MaterialTheme.typography.bodySmall,
-                            textAlign = TextAlign.Center,
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                        )
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(
+                                text = permText,
+                                color = Color(0xFFFDE68A),
+                                style = MaterialTheme.typography.bodySmall,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.padding(start = 14.dp, end = 14.dp, top = 10.dp),
+                            )
+                            TextButton(onClick = onOpenAppSettings) { Text("Open Settings") }
+                        }
                     }
                 }
             }
@@ -547,7 +663,15 @@ private fun StandbyHomeContent(
                 }
                 Spacer(modifier = Modifier.height(10.dp))
             } else {
-                if (uiState.totalPendingCaptures > 0) {
+                if (uiState.isQueuePaused) {
+                    UnsentPhotosBanner(
+                        count = uiState.totalPendingCaptures,
+                        canRetry = uiState.canRetryUnsentPhotos,
+                        onRetry = onRetryUnsentPhotos,
+                        onDiscard = onDiscardUnsentPhotos,
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                } else if (uiState.totalPendingCaptures > 0) {
                     QueueProgressPill(pendingCount = uiState.totalPendingCaptures)
                     Spacer(modifier = Modifier.height(8.dp))
                 }
@@ -733,6 +857,8 @@ private fun ActiveCameraContent(
     onQrDecoded: (com.lanclip.app.crypto.PairingQrData) -> Unit,
     onQrInvalid: (String) -> Unit,
     onUnpair: () -> Unit,
+    onRetryUnsentPhotos: () -> Unit,
+    onDiscardUnsentPhotos: () -> Unit,
 ) {
     BackHandler(enabled = true) {
         onCloseCamera()
@@ -1099,7 +1225,15 @@ private fun ActiveCameraContent(
                         if (uiState.feedbackMessage != null) {
                             Spacer(modifier = Modifier.height(8.dp))
                         }
-                        if (uiState.totalPendingCaptures > 0) {
+                        if (uiState.isQueuePaused) {
+                            UnsentPhotosBanner(
+                                count = uiState.totalPendingCaptures,
+                                canRetry = uiState.canRetryUnsentPhotos,
+                                onRetry = onRetryUnsentPhotos,
+                                onDiscard = onDiscardUnsentPhotos,
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                        } else if (uiState.totalPendingCaptures > 0) {
                             QueueProgressPill(pendingCount = uiState.totalPendingCaptures)
                             Spacer(modifier = Modifier.height(8.dp))
                         }
@@ -1291,7 +1425,7 @@ private fun CameraTopBar(
                         contentDescription = "Scan QR",
                     )
                 }
-            } else if (uiState.status is ConnectionStatus.Connected) {
+            } else if (uiState.status is ConnectionStatus.Connected && uiState.pendingCrop == null) {
                 FilledTonalIconButton(
                     onClick = onOpenCamera,
                     colors = IconButtonDefaults.filledTonalIconButtonColors(
@@ -1628,28 +1762,20 @@ fun LanClipSettingsSheet(
             )
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = "Choose capture modes and image cropping behavior.",
+                text = "Choose capture, cropping and privacy options.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = Color(0xFF94A3B8),
             )
 
             Spacer(modifier = Modifier.height(16.dp))
 
-            Text(
-                text = "Capture Modes",
-                style = MaterialTheme.typography.labelLarge,
-                color = Color(0xFF5EEAD4),
-                fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.padding(bottom = 6.dp, start = 4.dp),
-            )
-            Surface(
-                color = Color(0xFF0B1120),
-                shape = RoundedCornerShape(20.dp),
+            // Only the options scroll, so Done stays reachable on short screens and large fonts.
+            Column(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .border(1.dp, Color(0xFF1E293B), RoundedCornerShape(20.dp)),
+                    .weight(1f, fill = false)
+                    .verticalScroll(rememberScrollState()),
             ) {
-                Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
+                SettingsSection(title = "Capture Modes") {
                     SettingsSwitchRow(
                         checked = cameraEnabled,
                         title = "Camera",
@@ -1664,31 +1790,16 @@ fun LanClipSettingsSheet(
                         onCheckedChange = onToggleAudioEnabled,
                     )
                 }
-            }
-            Text(
-                text = "At least one capture mode must stay enabled.",
-                style = MaterialTheme.typography.labelSmall,
-                color = Color(0xFF64748B),
-                modifier = Modifier.padding(top = 6.dp, start = 4.dp),
-            )
+                Text(
+                    text = "At least one capture mode must stay enabled.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color(0xFF64748B),
+                    modifier = Modifier.padding(top = 6.dp, start = 4.dp),
+                )
 
-            Spacer(modifier = Modifier.height(16.dp))
+                Spacer(modifier = Modifier.height(16.dp))
 
-            Text(
-                text = "Cropping",
-                style = MaterialTheme.typography.labelLarge,
-                color = Color(0xFF5EEAD4),
-                fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.padding(bottom = 6.dp, start = 4.dp),
-            )
-            Surface(
-                color = Color(0xFF0B1120),
-                shape = RoundedCornerShape(20.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .border(1.dp, Color(0xFF1E293B), RoundedCornerShape(20.dp)),
-            ) {
-                Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
+                SettingsSection(title = "Cropping") {
                     SettingsSwitchRow(
                         checked = cropAfterCameraCapture,
                         title = "Crop after camera capture",
@@ -1702,7 +1813,11 @@ fun LanClipSettingsSheet(
                         subtitle = "Open crop editor when sharing to LanClip",
                         onCheckedChange = onToggleCropGallery,
                     )
-                    HorizontalDivider(color = Color(0xFF1E293B), thickness = 1.dp)
+                }
+
+                Spacer(modifier = Modifier.height(16.dp))
+
+                SettingsSection(title = "Privacy") {
                     SettingsSwitchRow(
                         checked = hideFromScreenshots,
                         title = "Hide camera and review screens",
@@ -1712,7 +1827,7 @@ fun LanClipSettingsSheet(
                 }
             }
 
-            Spacer(modifier = Modifier.height(20.dp))
+            Spacer(modifier = Modifier.height(16.dp))
 
             Button(
                 onClick = onDismiss,
@@ -1731,6 +1846,28 @@ fun LanClipSettingsSheet(
                     fontWeight = FontWeight.SemiBold,
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun SettingsSection(title: String, content: @Composable () -> Unit) {
+    Text(
+        text = title,
+        style = MaterialTheme.typography.labelLarge,
+        color = Color(0xFF5EEAD4),
+        fontWeight = FontWeight.SemiBold,
+        modifier = Modifier.padding(bottom = 6.dp, start = 4.dp),
+    )
+    Surface(
+        color = Color(0xFF0B1120),
+        shape = RoundedCornerShape(20.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, Color(0xFF1E293B), RoundedCornerShape(20.dp)),
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
+            content()
         }
     }
 }
@@ -1818,6 +1955,7 @@ private fun StatusPill(
         } else {
             Color(0xFFF59E0B) to "PC Unreachable"
         }
+        is ConnectionStatus.HostProblem -> Color(0xFFF59E0B) to "PC Problem"
         is ConnectionStatus.Pairing -> Color(0xFF38BDF8) to "Pairing with ${status.host}..."
         ConnectionStatus.Checking -> Color(0xFF94A3B8) to "Checking PC..."
         ConnectionStatus.Unpaired -> Color(0xFF94A3B8) to "Not Paired"

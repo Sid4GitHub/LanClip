@@ -11,6 +11,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.PowerManager
 import android.os.SystemClock
+import android.provider.Settings
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -78,7 +79,11 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
 
         wasScreenOffOrLocked = isDeviceLocked()
-        dispatchIncomingShareIntent(intent)
+        // A recreated activity, or one opened from Recents, still carries the old share.
+        val fromHistory = intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0
+        if (savedInstanceState == null && !fromHistory) {
+            dispatchIncomingShareIntent(intent)
+        }
 
         setContent {
             val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -177,6 +182,12 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
+            val openAppSettings = {
+                startActivity(
+                    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)),
+                )
+            }
+
             val lifecycleOwner = LocalLifecycleOwner.current
             DisposableEffect(lifecycleOwner) {
                 val observer = LifecycleEventObserver { _, event ->
@@ -243,6 +254,11 @@ class MainActivity : ComponentActivity() {
                     onQrInvalid = viewModel::onQrInvalid,
                     onRefreshStatus = viewModel::refreshConnectionStatus,
                     onUnpair = viewModel::unpairDevice,
+                    onOpenAppSettings = openAppSettings,
+                    onRetryUnsentPhotos = viewModel::retryUnsentPhotos,
+                    onDiscardUnsentPhotos = viewModel::discardUnsentPhotos,
+                    onReplaceWithShare = viewModel::replaceWithWaitingShare,
+                    onKeepEditing = viewModel::keepEditing,
                     captureExecutor = viewModel.captureExecutor,
                 )
             }
@@ -345,7 +361,7 @@ class MainActivity : ComponentActivity() {
             ?: intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
         intent.action = null
         if (streamUri != null) {
-            viewModel.handleSharedImage(streamUri)
+            viewModel.handleSharedImage(streamUri.toString())
         }
     }
 }

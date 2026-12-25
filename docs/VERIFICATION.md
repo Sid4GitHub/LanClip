@@ -32,7 +32,7 @@ Run from `windows-host/`:
 ```powershell
 cargo fmt --check
 cargo clippy --all-targets --locked -- -D warnings
-cargo test --locked        # 76 tests; 3 more run only on request
+cargo test --locked        # 94 tests; 4 more run only on request
 cargo build --release
 ```
 
@@ -43,7 +43,7 @@ Expected release binary: `windows-host\target\release\lanclip-host.exe` (subsyst
 Run from repository root:
 
 ```powershell
-.\gradlew.bat :app:testDebugUnitTest   # 91 JVM tests; 1 more runs only in the interop script
+.\gradlew.bat :app:testDebugUnitTest   # 113 JVM tests; 1 more runs only in the interop script
 .\gradlew.bat :app:assembleDebug
 .\gradlew.bat :app:assembleRelease      # R8-optimized signed APK (requires keystore.properties)
 ```
@@ -64,6 +64,7 @@ cd windows-host
 cargo deny check                                                 # licences, advisories, sources
 cargo test --release bench_image -- --ignored --nocapture        # image benchmark
 cargo test live_mdns -- --ignored                                # publishes a test record on the LAN
+cargo test busy_clipboard -- --ignored                           # replaces the current clipboard
 cargo +nightly fuzz run frame_header                             # also: media_envelope, wav
 ```
 
@@ -91,7 +92,7 @@ This records only this PC's build of `aapt2`. To build on Linux after an Android
    - Open the Android Gallery / Files app (`DCIM/` and `Pictures/`) and confirm zero captured photos were written to disk.
 4. **Copy & Auto-Paste Mode & Optional Archive:**
    - Select **Copy & Auto-Paste** (and optionally **Save Images to Documents\LanClip**) in the Windows tray menu.
-   - Place cursor focus inside a browser AI chat input (e.g., Gemini, ChatGPT, Claude) on Windows, capture a photo on Android, and confirm Android reports `"Pasted to PC"` while the image auto-pastes into the focused window (and saves under `Documents\LanClip\` when toggled ON).
+   - Place cursor focus inside a browser AI chat input (e.g., Gemini, ChatGPT, Claude) on Windows, capture a photo on Android, and confirm Android reports `"Paste sent to PC"` while the image auto-pastes into the focused window (and saves under `Documents\LanClip\` when toggled ON).
 5. **Reconnect on Resume/Unlock, Persistence & Unpair Flow:**
    - Exit and restart `lanclip-host.exe` (or reboot Windows). Re-open LanClip or unlock the phone (`ACTION_USER_PRESENT`) and confirm the green `Connected` badge restores automatically via `/v2/ping` (**Copy Only (Default)** restored as safe default).
    - Toggle **Enable Notifications** off in the tray menu and verify routine `/v2/ping` and `/v2/image` communications no longer raise toast banners.
@@ -185,3 +186,38 @@ Automated tests do not cover these:
 5. **Clipboard privacy:** with **Allow Clipboard History** off, confirm nothing appears in `Win+V` or on a synced device.
 6. **Phone traffic:** capture traffic from a release build while scanning. Only LAN addresses should appear.
 7. **Tray:** use **Open Log Folder** and **Copy Diagnostics**, and start a second copy to see the "already running" notice.
+
+---
+
+## 8. Regression Checklist for 2.1.0
+
+None of these has been checked on real devices yet.
+
+**Delivery**
+
+- [ ] Toggle the size slider from the tray icon 20 times; the host keeps running.
+- [ ] Switch to Disabled during transcription; nothing is copied or pasted.
+- [ ] Switch windows during transcription; the text is copied and the notice says so.
+- [ ] Paste into a window that runs as administrator; it copies with a notice.
+- [ ] Hold the clipboard open for 500 ms; delivery still succeeds.
+- [ ] Move the slider from 50 KB to Original between two photos; after the first response, the next photo is uncapped.
+
+**Unsent items**
+
+- [ ] Fail a photo + voice send, then send a new photo; no old audio is attached.
+- [ ] Turn Wi-Fi off during a send from the editor; photo, edits and voice note remain and Retry works.
+- [ ] Queue five photos and drop Wi-Fi after the second; the rest can be retried.
+- [ ] Toggle dark mode while editing; crop, strokes and undo remain.
+- [ ] Share an image while another is open; Replace and Keep editing both work.
+- [ ] Unpair on the PC during an edit, then use Scan QR in the editor; the item is still there.
+- [ ] Share a 50 MP or larger image on a low-memory phone; no crash.
+- [ ] Share an image, kill the app and reopen it from Recents; nothing is sent again.
+
+**Pairing and setup**
+
+- [ ] Set the phone clock 5 minutes ahead; pairing succeeds.
+- [ ] Unpair on the phone, then pair again without using the PC's Unpair menu.
+- [ ] Use 2.1.0 with 2.0.0 in both directions, including unpair.
+- [ ] Pick another adapter under Network, unplug it and plug it back in.
+- [ ] Turn on Start with Windows and sign in again.
+- [ ] Deny the camera and microphone permissions; Open Settings opens the app's page.

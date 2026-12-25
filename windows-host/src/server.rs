@@ -23,16 +23,13 @@ use crate::audio::{
     parse_media_envelope, AudioPolicyDecision, AudioPolicyGate, ParsedImagePart, SanitizedWavAudio,
     TranscriptionPermit, WavValidationOutcome,
 };
-use crate::clipboard::{
-    decode_and_process_image, deliver_image_and_text, inject_ctrl_v, write_dib_to_clipboard,
-    write_text_to_clipboard,
-};
 use crate::crypto::{
     complete_server_handshake, decrypt_lclp_payload, parse_lclp_header, parse_lclp_prefix,
     HandshakeRequest, HandshakeResponse, LclpHeader, SessionKey, FLAG_AUDIO_WAV, FLAG_BUNDLE_MEDIA,
-    FLAG_JPEG, FLAG_PING, FLAG_WEBP, LCLP_HEADER_LEN, NONCE_LEN,
+    FLAG_JPEG, FLAG_PING, FLAG_UNPAIR, FLAG_WEBP, LCLP_HEADER_LEN, NONCE_LEN,
 };
 use crate::deliveries::{outcome, Begin, Deliveries, DeliveryId, Outcome, DELIVERY_ID_LEN};
+use crate::delivery::{Delivered, Delivery, Desktop, Live, Part, WindowsDesktop};
 use crate::error::AppError;
 use crate::groq_client::GroqClient;
 use crate::limits::UploadGate;
@@ -53,6 +50,7 @@ const MAX_PING_BYTES: usize = 64;
 pub const ROUTE_HANDSHAKE: &str = "/v2/handshake";
 pub const ROUTE_IMAGE: &str = "/v2/image";
 pub const ROUTE_PING: &str = "/v2/ping";
+pub const ROUTE_UNPAIR: &str = "/v2/unpair";
 
 const MAC_LOOKUP_ATTEMPTS: usize = 3;
 const MAC_LOOKUP_RETRY: Duration = Duration::from_millis(200);
@@ -67,8 +65,7 @@ pub struct ServerState {
     pub uploads: Arc<UploadGate>,
     pub deliveries: Arc<Deliveries>,
     pub sessions: Arc<SessionStore>,
-    #[cfg(test)]
-    pub skip_clipboard: bool,
+    pub desktop: Arc<dyn Desktop>,
 }
 
 #[derive(Debug, Serialize)]
@@ -83,11 +80,27 @@ pub struct PingResponse {
     pub audio_write_enabled: bool,
 }
 
+/// `status`, `max_image_kb` and `audio_status` are all that a 2.0.0 phone reads.
 #[derive(Debug, Serialize)]
 pub struct ImageResponse {
     pub status: &'static str,
     pub max_image_kb: Option<u32>,
     pub audio_status: Option<&'static str>,
+    /// Settings when the delivery ended, which may differ from when it began.
+    pub mode: &'static str,
+    pub audio_enabled: bool,
+    pub audio_write_enabled: bool,
+    /// `pasted`, `copied` or `failed`, or null if there was no such part.
+    pub image_status: Option<&'static str>,
+    pub text_status: Option<&'static str>,
+    /// Why auto-paste only copied: `window_changed`, `elevated` or `paste_blocked`.
+    pub copy_reason: Option<&'static str>,
+    pub saved: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct UnpairResponse {
+    status: &'static str,
 }
 
 pub fn build_router(
@@ -104,8 +117,7 @@ pub fn build_router(
         uploads: Arc::default(),
         deliveries: Arc::default(),
         sessions,
-        #[cfg(test)]
-        skip_clipboard: false,
+        desktop: Arc::new(WindowsDesktop),
     })
 }
 
@@ -117,11 +129,13 @@ fn router_for(srv: ServerState) -> Router {
     let handshake_route = post(handle_handshake).layer(DefaultBodyLimit::max(MAX_HANDSHAKE_BYTES));
     let image_route = post(handle_image).layer(DefaultBodyLimit::max(MAX_IMAGE_BYTES));
     let ping_route = post(handle_ping).layer(DefaultBodyLimit::max(MAX_PING_BYTES));
+    let unpair_route = post(handle_unpair).layer(DefaultBodyLimit::max(MAX_PING_BYTES));
 
     Router::new()
         .route(ROUTE_HANDSHAKE, handshake_route)
         .route(ROUTE_IMAGE, image_route)
         .route(ROUTE_PING, ping_route)
+        .route(ROUTE_UNPAIR, unpair_route)
         // An older phone app gets told what to do instead of a bare 404.
         .route("/v1/{*rest}", any(|| async { AppError::UpdateRequired }))
         .with_state(srv)
@@ -133,16 +147,42 @@ fn router_for(srv: ServerState) -> Router {
 
 const UNPAIR_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Forgets the pairing in memory. The new generation makes saves that are still running stale; the
+/// caller deletes the file with it.
+fn clear_pairing(app: &mut AppState, sessions: &SessionStore) -> u64 {
+    app.pairing = PairingState::Unpaired;
+    app.unrecognized_mac = None;
+    net_service::wake();
+    sessions.next_generation()
+}
+
+/// Reports the end of a pairing, whichever side asked for it.
+fn notify_unpaired(app: &AppState, removed: &anyhow::Result<()>) {
+    match removed {
+        Ok(()) => app.notify_info(
+            "LanClip Unpaired",
+            "Paired device session wiped. Ready for a new QR pairing.",
+        ),
+        Err(err) => {
+            tracing::error!(error = %err, "Failed to remove session.bin");
+            app.notify_security_warning(
+                "LanClip Unpair Incomplete",
+                "The saved session could not be deleted and may return after a restart. Click Unpair Device again.",
+            );
+        }
+    }
+}
+
 /// Drops the pairing and removes the saved session. Blocking; call from the UI thread.
 pub fn unpair_device(state: &SharedState, sessions: &SessionStore) -> anyhow::Result<()> {
-    let generation = {
-        let mut st = state.blocking_write();
-        st.pairing = PairingState::Unpaired;
-        st.unrecognized_mac = None;
-        sessions.next_generation()
-    };
-    net_service::wake();
+    let generation = clear_pairing(&mut state.blocking_write(), sessions);
     sessions.delete_blocking(generation, UNPAIR_TIMEOUT)
+}
+
+/// The tray's Unpair Device: like [`unpair_device`], and tells the user how it went.
+pub fn unpair_from_tray(state: &SharedState, sessions: &SessionStore) {
+    let removed = unpair_device(state, sessions);
+    notify_unpaired(&state.blocking_read(), &removed);
 }
 
 /// Accepts the address the paired phone now uses. Blocking; call from the UI thread.
@@ -394,15 +434,13 @@ pub async fn expire_pending(
     }
 }
 
-/// Host settings at the moment a frame was accepted.
+/// Host settings reported to the phone.
 #[derive(Clone, Copy)]
 struct Settings {
     mode: OperatingMode,
     ip: Ipv4Addr,
     port: u16,
     max_image_kb: Option<u32>,
-    save_to_documents: bool,
-    allow_clipboard_history: bool,
     audio_enabled: bool,
     audio_write_enabled: bool,
 }
@@ -414,8 +452,6 @@ impl Settings {
             ip: app.bound_ip,
             port: app.bound_port,
             max_image_kb: app.max_image_kb,
-            save_to_documents: app.save_to_documents,
-            allow_clipboard_history: app.allow_clipboard_history,
             audio_enabled: app.audio_enabled,
             audio_write_enabled: app.audio_write_enabled,
         }
@@ -607,6 +643,43 @@ async fn handle_ping(
     }))))
 }
 
+/// The phone ends the pairing. Its session id decides which one, so a late request cannot remove a
+/// newer pairing.
+async fn handle_unpair(
+    State(srv): State<ServerState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    body: Bytes,
+) -> Result<Response, AppError> {
+    let peer_v4 = peer_ipv4(peer)?;
+    let header = parse_lclp_header(&body, FLAG_UNPAIR)
+        .inspect_err(|_| srv.rate_limiter.record_failure(peer.ip()))?;
+    let sid = header.sid;
+    let (accepted, _) = authenticate(&srv, peer, peer_v4, header, body, ROUTE_UNPAIR).await?;
+
+    let generation = {
+        let mut app = srv.app.write().await;
+        let current = app.pairing.session().is_some_and(|s| s.sid == sid);
+        current.then(|| clear_pairing(&mut app, &srv.sessions))
+    };
+    let mut result = Ok(UnpairResponse { status: "ok" });
+    if let Some(generation) = generation {
+        tracing::info!(peer = %redact_ip(peer_v4), "Unpaired by the phone");
+        let sessions = srv.sessions.clone();
+        let removed = tokio::task::spawn_blocking(move || {
+            sessions.delete_blocking(generation, UNPAIR_TIMEOUT)
+        })
+        .await
+        .unwrap_or_else(|err| Err(err.into()));
+        let app = srv.app.read().await;
+        app.send_ui(UiCommand::RefreshTrayStatus);
+        notify_unpaired(&app, &removed);
+        if let Err(err) = removed {
+            result = Err(AppError::Internal(err.to_string()));
+        }
+    }
+    Ok(accepted.sealer.respond(to_outcome(result)))
+}
+
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 const BODY_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -724,6 +797,7 @@ async fn handle_image(
     // The used number is committed before any slow work, and on disk before any Groq call, so a
     // crash mid-transcription cannot let an attacker replay an audio frame.
     let client_name = accepted.session.client_name.clone();
+    let sid = accepted.session.sid;
     let seq_saved = save_progress(&srv, accepted.generation, accepted.session).await;
 
     if plaintext.len() < DELIVERY_ID_LEN {
@@ -744,7 +818,8 @@ async fn handle_image(
                 srv: srv.clone(),
                 peer: peer_v4,
                 client_name,
-                settings: accepted.settings,
+                sid,
+                window: srv.desktop.foreground_window(),
                 seq_saved,
                 flags,
                 started,
@@ -773,7 +848,10 @@ struct MediaJob {
     srv: ServerState,
     peer: Ipv4Addr,
     client_name: String,
-    settings: Settings,
+    /// The pairing that sent this frame.
+    sid: [u8; 16],
+    /// The window in front when the frame arrived.
+    window: isize,
     seq_saved: bool,
     flags: u8,
     started: Instant,
@@ -785,26 +863,15 @@ struct MediaJob {
 struct AudioResult {
     transcript: Option<Zeroizing<String>>,
     status: Option<&'static str>,
-}
-
-struct Delivered {
-    status: &'static str,
-    dib_bytes: usize,
-    saved: bool,
-    decode_ms: u64,
-    note: Option<&'static str>,
+    /// True if Groq was asked, which can take long enough for the user to change windows.
+    attempted: bool,
 }
 
 impl MediaJob {
     async fn run(&self, plaintext: Zeroizing<Vec<u8>>) -> Result<ImageResponse, AppError> {
-        let Settings {
-            mode,
-            audio_enabled,
-            audio_write_enabled,
-            max_image_kb,
-            ..
-        } = self.settings;
-        if mode == OperatingMode::Disabled {
+        let result = self.process(plaintext).await;
+        // By code, because the error may be wrapped to mention a saved image.
+        if matches!(&result, Err(err) if err.status_and_code().1 == "DISABLED") {
             self.srv.app.read().await.notify_info(
                 "LanClip Transfer Rejected",
                 format!(
@@ -812,6 +879,24 @@ impl MediaJob {
                     self.peer
                 ),
             );
+        }
+        result
+    }
+
+    async fn process(&self, plaintext: Zeroizing<Vec<u8>>) -> Result<ImageResponse, AppError> {
+        let Settings {
+            mode,
+            audio_enabled,
+            audio_write_enabled,
+            ..
+        } = {
+            let app = self.srv.app.read().await;
+            if !is_current(&app, &self.sid) {
+                return Err(AppError::Unauthorized);
+            }
+            Settings::of(&app)
+        };
+        if mode == OperatingMode::Disabled {
             return Err(AppError::Disabled);
         }
 
@@ -849,23 +934,29 @@ impl MediaJob {
                 } else {
                     "ignored"
                 }),
+                attempted: false,
             },
         };
         let transcribe_ms = stage.elapsed().as_millis() as u64;
         let has_transcript = audio.transcript.is_some();
         let stage = Instant::now();
-        let delivered = self.deliver(parsed.image, audio.transcript).await?;
+        let expected_window = audio.attempted.then_some(self.window);
+        let delivered = self
+            .deliver(parsed.image, audio.transcript, expected_window)
+            .await?;
         let deliver_ms = stage.elapsed().as_millis() as u64;
+        let now = Settings::of(&*self.srv.app.read().await);
 
         tracing::info!(
             client = %self.client_name,
             peer = %redact_ip(self.peer),
             incoming_bytes,
             dib_bytes = delivered.dib_bytes,
-            max_image_kb = ?max_image_kb,
+            max_image_kb = ?now.max_image_kb,
             saved_to_documents = delivered.saved,
             audio_status = ?audio.status,
-            status = delivered.status,
+            status = delivered.status(),
+            copy_reason = ?delivered.reason,
             receive_ms = self.receive_ms,
             verify_ms = self.verify_ms,
             transcribe_ms,
@@ -877,9 +968,16 @@ impl MediaJob {
         self.notify(&delivered, audio.status, has_image, has_transcript)
             .await;
         Ok(ImageResponse {
-            status: delivered.status,
-            max_image_kb,
+            status: delivered.status(),
+            max_image_kb: now.max_image_kb,
             audio_status: audio.status,
+            mode: now.mode.as_wire_str(),
+            audio_enabled: now.audio_enabled,
+            audio_write_enabled: now.audio_write_enabled,
+            image_status: delivered.image.map(Part::as_wire_str),
+            text_status: delivered.text.map(Part::as_wire_str),
+            copy_reason: delivered.reason.map(|reason| reason.as_wire_str()),
+            saved: delivered.saved,
         })
     }
 
@@ -894,6 +992,7 @@ impl MediaJob {
         let only_status = |status| AudioResult {
             transcript: None,
             status: Some(status),
+            attempted: false,
         };
         let validation = tokio::task::spawn_blocking(move || SanitizedWavAudio::from_raw_wav(wav))
             .await
@@ -914,6 +1013,7 @@ impl MediaJob {
             Ok(text) => Ok(AudioResult {
                 transcript: Some(Zeroizing::new(text)),
                 status: Some("transcribed"),
+                attempted: true,
             }),
             Err(err) => {
                 let key_missing = matches!(err, AppError::GroqKeyMissing);
@@ -932,11 +1032,10 @@ impl MediaJob {
                 if !has_image {
                     return Err(err);
                 }
-                Ok(only_status(if key_missing {
-                    "key_missing"
-                } else {
-                    "failed"
-                }))
+                Ok(AudioResult {
+                    attempted: true,
+                    ..only_status(if key_missing { "key_missing" } else { "failed" })
+                })
             }
         }
     }
@@ -946,17 +1045,33 @@ impl MediaJob {
         &self,
         image: Option<ParsedImagePart>,
         text: Option<Zeroizing<String>>,
+        expected_window: Option<isize>,
     ) -> Result<Delivered, AppError> {
-        #[cfg(test)]
-        let skip_clipboard = self.srv.skip_clipboard;
-        #[cfg(not(test))]
-        let skip_clipboard = false;
-
-        let settings = self.settings;
+        let desktop = self.srv.desktop.clone();
+        let app = self.srv.app.clone();
+        let sid = self.sid;
         let _delivery_guard = self.srv.delivery_lock.lock().await;
-        tokio::task::spawn_blocking(move || deliver_blocking(image, text, settings, skip_clipboard))
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?
+        tokio::task::spawn_blocking(move || {
+            // Locked only for each read. The tray thread needs the lock while this sleeps.
+            let live = || {
+                let app = app.blocking_read();
+                Live {
+                    mode: app.mode,
+                    same_session: is_current(&app, &sid),
+                    max_image_kb: app.max_image_kb,
+                    save_to_documents: app.save_to_documents,
+                    allow_history: app.allow_clipboard_history,
+                }
+            };
+            Delivery {
+                desktop: &*desktop,
+                live: &live,
+                expected_window,
+            }
+            .run(image, text)
+        })
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?
     }
 
     async fn notify(
@@ -967,18 +1082,35 @@ impl MediaJob {
         has_transcript: bool,
     ) {
         let from = format!("{} ({})", self.client_name, self.peer);
-        let pasted = delivered.status == "pasted";
-        let verb = if pasted { "Copied & pasted" } else { "Copied" };
+        let pasted = delivered.status() == "pasted";
+        let verb = if pasted { "Paste sent for" } else { "Copied" };
         let app = self.srv.app.read().await;
-        if let Some(note) = delivered.note {
-            app.notify_info("LanClip Delivery Notice", note);
+        let only_image_pasted =
+            delivered.image == Some(Part::Pasted) && delivered.text == Some(Part::Copied);
+        if delivered.text == Some(Part::Failed) {
+            app.notify_info(
+                "LanClip Delivery Notice",
+                format!("{verb} the image, but the text could not be delivered."),
+            );
+        } else if let Some(reason) = delivered.reason {
+            let notice = reason.notice();
+            app.notify_info(
+                "LanClip Delivery Notice",
+                if only_image_pasted {
+                    format!("Image paste sent. For the text: {notice}")
+                } else {
+                    notice.into()
+                },
+            );
+        } else if only_image_pasted {
+            app.notify_info(
+                "LanClip Delivery Notice",
+                "Image paste sent. The text was only copied.",
+            );
         } else if has_image && has_transcript {
             app.notify_info(
                 "LanClip Image + Voice Received",
-                format!(
-                    "{} image and transcribed note from {from}",
-                    if pasted { "Pasted" } else { "Copied" }
-                ),
+                format!("{verb} image and transcribed note from {from}"),
             );
         } else if has_image {
             let suffix = match audio_status {
@@ -1011,69 +1143,8 @@ impl MediaJob {
     }
 }
 
-fn deliver_blocking(
-    image: Option<ParsedImagePart>,
-    text: Option<Zeroizing<String>>,
-    settings: Settings,
-    skip_clipboard: bool,
-) -> Result<Delivered, AppError> {
-    let internal = |e: anyhow::Error| AppError::Internal(e.to_string());
-    let allow_history = settings.allow_clipboard_history;
-    let auto_paste = settings.mode == OperatingMode::CopyAndAutoPaste;
-
-    let decoding = Instant::now();
-    let decoded = image
-        .map(|img| {
-            decode_and_process_image(
-                &img.bytes,
-                img.format,
-                settings.max_image_kb,
-                settings.save_to_documents,
-            )
-        })
-        .transpose()?;
-    let (dib, saved_path) = match decoded {
-        Some((dib, path)) => (Some(dib), path),
-        None => (None, None),
-    };
-    let decode_ms = decoding.elapsed().as_millis() as u64;
-    let mut delivered = Delivered {
-        status: "copied",
-        dib_bytes: dib.as_ref().map_or(0, |d| d.byte_len()),
-        saved: saved_path.is_some(),
-        decode_ms,
-        note: None,
-    };
-    if dib.is_none() && text.is_none() {
-        delivered.status = "skipped";
-        return Ok(delivered);
-    }
-    if skip_clipboard {
-        return Ok(delivered);
-    }
-
-    let pasted = if let (Some(dib), Some(text)) = (&dib, &text) {
-        let (pasted, note) =
-            deliver_image_and_text(dib, text, auto_paste, allow_history).map_err(internal)?;
-        delivered.note = note;
-        pasted
-    } else {
-        if let Some(dib) = &dib {
-            write_dib_to_clipboard(dib, allow_history).map_err(internal)?;
-        } else if let Some(text) = &text {
-            write_text_to_clipboard(text, allow_history).map_err(internal)?;
-        }
-        auto_paste
-            && inject_ctrl_v()
-                .inspect_err(|err| {
-                    tracing::warn!(error = %err, "Clipboard written but Ctrl+V SendInput failed");
-                })
-                .is_ok()
-    };
-    if pasted {
-        delivered.status = "pasted";
-    }
-    Ok(delivered)
+fn is_current(app: &AppState, sid: &[u8; 16]) -> bool {
+    app.pairing.session().is_some_and(|s| s.sid == *sid)
 }
 
 #[cfg(test)]
@@ -1087,6 +1158,7 @@ mod tests {
     use crate::crypto::{
         build_handshake_request_for_test, build_lclp_frame_for_test, generate_ephemeral_pairing,
     };
+    use crate::delivery::testing::FakeDesktop;
     use crate::persistence::{FailingSessionBackend, MemorySessionBackend, SessionBackend};
     use crate::session_keys::open_response_for_test;
     use crate::state::{MacResolver, ServerStatus};
@@ -1108,7 +1180,7 @@ mod tests {
         let sid: [u8; 16] = bytes[8..24].try_into().unwrap();
         let seq = u64::from_be_bytes(bytes[24..32].try_into().unwrap());
         let key = Zeroizing::new(SessionState::TEST_S2C);
-        let (_, body) = [ROUTE_PING, ROUTE_IMAGE]
+        let (_, body) = [ROUTE_PING, ROUTE_IMAGE, ROUTE_UNPAIR]
             .iter()
             .find_map(|route| open_response_for_test(&key, &sid, seq, route, bytes))
             .expect("sealed answer should open with the session key");
@@ -1151,6 +1223,8 @@ mod tests {
             ui_tx: Some(tx),
             mac_resolver: Arc::new(MockMacResolver(Mutex::new(map))),
             unrecognized_mac: None,
+            preferred_adapter: None,
+            adapters: Vec::new(),
         }));
         let router = build_router(state, Arc::new(RateLimiter::default()), memory_store());
         (router, rx)
@@ -1350,6 +1424,8 @@ mod tests {
             ui_tx: Some(tx),
             mac_resolver: Arc::new(MockMacResolver(Mutex::new(map))),
             unrecognized_mac: None,
+            preferred_adapter: None,
+            adapters: Vec::new(),
         }));
         let app = build_router(state, Arc::new(RateLimiter::default()), memory_store());
 
@@ -1403,6 +1479,8 @@ mod tests {
             ui_tx: Some(tx),
             mac_resolver: Arc::new(MockMacResolver(Mutex::new(map))),
             unrecognized_mac: None,
+            preferred_adapter: None,
+            adapters: Vec::new(),
         }));
         let app = build_router(state, Arc::new(RateLimiter::default()), memory_store());
 
@@ -1505,6 +1583,8 @@ mod tests {
             ui_tx: Some(tx),
             mac_resolver: Arc::new(MockMacResolver(Mutex::new(map))),
             unrecognized_mac: None,
+            preferred_adapter: None,
+            adapters: Vec::new(),
         }));
         let rate_limiter = Arc::new(RateLimiter::default());
         router_for(ServerState {
@@ -1516,7 +1596,7 @@ mod tests {
             uploads: Arc::default(),
             deliveries: Arc::default(),
             sessions: memory_store(),
-            skip_clipboard: true,
+            desktop: Arc::<FakeDesktop>::default(),
         })
     }
 
@@ -1800,6 +1880,8 @@ mod tests {
                 PHONE_IP, PHONE_MAC,
             )])))),
             unrecognized_mac: None,
+            preferred_adapter: None,
+            adapters: Vec::new(),
         }));
         let store = Arc::new(SessionStore::new(sessions));
         let router = build_router(
@@ -2146,6 +2228,151 @@ mod tests {
         assert_eq!(second, first);
     }
 
+    fn jpeg() -> Vec<u8> {
+        let mut jpg = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(4, 4)
+            .write_to(&mut jpg, image::ImageFormat::Jpeg)
+            .unwrap();
+        jpg.into_inner()
+    }
+
+    /// Changes the host while a photo waits for its turn, and returns the answer and the steps.
+    async fn deliver_with_change(
+        change: impl FnOnce(&mut AppState),
+    ) -> (StatusCode, bool, serde_json::Value, Vec<String>) {
+        let mut st = AppState::for_test(paired());
+        st.mode = OperatingMode::CopyAndAutoPaste;
+        let state = Arc::new(tokio::sync::RwLock::new(st));
+        let desktop = Arc::<FakeDesktop>::default();
+        let delivery_lock = Arc::<tokio::sync::Mutex<()>>::default();
+        let app = router_for(ServerState {
+            app: state.clone(),
+            rate_limiter: Arc::default(),
+            groq: Arc::new(GroqClient::default()),
+            delivery_lock: delivery_lock.clone(),
+            handshake_lock: Arc::default(),
+            uploads: Arc::default(),
+            deliveries: Arc::default(),
+            sessions: memory_store(),
+            desktop: desktop.clone(),
+        });
+        let turn = delivery_lock.lock().await;
+        let frame = build_lclp_frame_for_test(
+            FLAG_JPEG,
+            &TEST_SID,
+            1,
+            [1; 4],
+            &TEST_K_C2S,
+            &media(1, &jpeg()),
+        );
+        let request = tokio::spawn(async move { send_raw(&app, ROUTE_IMAGE, frame).await });
+        let accepted = async {
+            while state
+                .read()
+                .await
+                .pairing
+                .session()
+                .unwrap()
+                .window
+                .highest()
+                == 0
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), accepted)
+            .await
+            .unwrap();
+        change(&mut *state.write().await);
+        drop(turn);
+        let (status, body) = request.await.unwrap();
+        let sealed = body.starts_with(b"LCLP");
+        (status, sealed, body_json(&body), desktop.steps())
+    }
+
+    #[tokio::test]
+    async fn the_latest_settings_decide_what_happens_to_a_waiting_photo() {
+        let (status, _, body, steps) = deliver_with_change(|_| {}).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["status"], "pasted");
+        assert_eq!(body["image_status"], "pasted");
+        assert_eq!(body["mode"], "auto_paste");
+        assert_eq!(body["saved"], false);
+        assert_eq!(steps, ["copy image", "paste"]);
+
+        let (_, _, body, steps) = deliver_with_change(|st| st.mode = OperatingMode::CopyOnly).await;
+        assert_eq!(body["status"], "copied");
+        assert_eq!(body["mode"], "copy_only");
+        assert_eq!(steps, ["copy image"]);
+
+        let (status, sealed, body, steps) =
+            deliver_with_change(|st| st.mode = OperatingMode::Disabled).await;
+        assert_eq!((status, sealed), (StatusCode::FORBIDDEN, true));
+        assert_eq!(body["error"], "DISABLED");
+        assert!(steps.is_empty());
+
+        let other = SessionState::for_test([0x77; 16], [0x78; 32], None);
+        for pairing in [PairingState::Unpaired, PairingState::Paired(other)] {
+            let (status, sealed, body, steps) =
+                deliver_with_change(|st| st.pairing = pairing).await;
+            assert_eq!((status, sealed), (StatusCode::UNAUTHORIZED, true));
+            assert_eq!(body["error"], "UNAUTHORIZED");
+            assert!(steps.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn the_phone_can_unpair_but_a_ping_cannot_be_reused_for_it() {
+        let backend = Arc::new(MemorySessionBackend::default());
+        let (app, state, _rx, store) = fixture(paired(), backend.clone());
+        let saved = state.read().await.pairing.session().unwrap().clone();
+        store.save(store.generation(), saved).await.unwrap();
+        let frame = |flag, sid: &[u8; 16], seq| {
+            build_lclp_frame_for_test(flag, sid, seq, [1; 4], &TEST_K_C2S, &[])
+        };
+
+        let ping = frame(FLAG_PING, &TEST_SID, 1);
+        assert_eq!(
+            send(&app, ROUTE_UNPAIR, ping.clone()).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        // Changing the flag breaks the seal.
+        let mut altered = ping.clone();
+        altered[5] = FLAG_UNPAIR;
+        assert_eq!(
+            send(&app, ROUTE_UNPAIR, altered).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            send(&app, ROUTE_UNPAIR, frame(FLAG_UNPAIR, &[9; 16], 1))
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        // An unpair frame is no ping either.
+        assert_eq!(
+            send(&app, ROUTE_PING, frame(FLAG_UNPAIR, &TEST_SID, 1))
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(send(&app, ROUTE_PING, ping).await.0, StatusCode::OK);
+        assert_eq!(
+            send(&app, ROUTE_UNPAIR, frame(FLAG_UNPAIR, &TEST_SID, 1))
+                .await
+                .0,
+            StatusCode::CONFLICT
+        );
+        assert!(state.read().await.pairing.session().is_some());
+
+        let (status, body) = send(&app, ROUTE_UNPAIR, frame(FLAG_UNPAIR, &TEST_SID, 2)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["status"], "ok");
+        assert!(matches!(state.read().await.pairing, PairingState::Unpaired));
+        store.flush_blocking(Duration::from_secs(5));
+        assert!(backend.load().unwrap().is_none());
+    }
+
     #[tokio::test]
     async fn first_frame_pins_the_address_and_a_failed_lookup_changes_nothing() {
         let mut session = SessionState::for_test(TEST_SID, TEST_K_C2S, None);
@@ -2163,7 +2390,7 @@ mod tests {
             uploads: Arc::default(),
             deliveries: Arc::default(),
             sessions: store.clone(),
-            skip_clipboard: true,
+            desktop: Arc::<FakeDesktop>::default(),
         };
         let pinned = || async { state.read().await.pairing.session().unwrap().paired_mac };
 
@@ -2227,7 +2454,7 @@ mod tests {
             uploads: Arc::default(),
             deliveries: Arc::default(),
             sessions: memory_store(),
-            skip_clipboard: true,
+            desktop: Arc::<FakeDesktop>::default(),
         });
         tokio::spawn(crate::limits::serve(listener, app));
 
@@ -2245,12 +2472,21 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        let st = state.read().await;
-        let PairingState::Paired(session) = &st.pairing else {
-            panic!("the first ping should confirm the pairing");
-        };
-        assert_eq!(session.client_name, "Interop Phone");
-        assert_eq!(session.window.highest(), 300);
-        assert_eq!(session.ratchet.epoch, 1);
+        {
+            let st = state.read().await;
+            let PairingState::Paired(session) = &st.pairing else {
+                panic!("the first ping should confirm the pairing");
+            };
+            assert_eq!(session.client_name, "Interop Phone");
+            assert_eq!(session.window.highest(), 300);
+            assert_eq!(session.ratchet.epoch, 1);
+        }
+        std::fs::write(dir.join("checked"), "ok").unwrap();
+        while !matches!(state.read().await.pairing, PairingState::Unpaired) {
+            assert!(Instant::now() < deadline, "the phone should unpair");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // Keep serving until the client has seen both answers.
+        tokio::time::sleep(Duration::from_secs(2)).await;
     }
 }
