@@ -49,20 +49,28 @@ object SharedImageDecoder {
             bounds.outHeight,
             maxEdgePx,
         )
-        val decodeOpts = BitmapFactory.Options().apply {
-            inSampleSize = sampleSize
-            inPreferredConfig = Bitmap.Config.ARGB_8888
+        // Rotation briefly needs a second bitmap, so it is inside the retry too.
+        ImagePayloadEncoder.retrySmallerOnOutOfMemory(sampleSize) { sample ->
+            val decodeOpts = BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            val pixelStream = resolver.openInputStream(uri) ?: error("Failed to reopen shared image")
+            val decoded = pixelStream.use { stream ->
+                BitmapFactory.decodeStream(stream, null, decodeOpts)
+            } ?: error("Failed to decode shared image")
+            var current = decoded
+            try {
+                current = ImagePayloadEncoder.applyExifOrientation(decoded, orientation)
+                val scaled = ImagePayloadEncoder.scaleBitmapToMaxEdge(current, maxEdgePx)
+                if (scaled !== current && !current.isRecycled) {
+                    current.recycle()
+                }
+                scaled
+            } catch (oom: OutOfMemoryError) {
+                if (!current.isRecycled) current.recycle()
+                throw oom
+            }
         }
-        val pixelStream = resolver.openInputStream(uri) ?: error("Failed to reopen shared image")
-        val decoded = pixelStream.use { stream ->
-            BitmapFactory.decodeStream(stream, null, decodeOpts)
-        } ?: error("Failed to decode shared image")
-
-        val upright = ImagePayloadEncoder.applyExifOrientation(decoded, orientation)
-        val scaled = ImagePayloadEncoder.scaleBitmapToMaxEdge(upright, maxEdgePx)
-        if (scaled !== upright && !upright.isRecycled) {
-            upright.recycle()
-        }
-        scaled
     }
 }

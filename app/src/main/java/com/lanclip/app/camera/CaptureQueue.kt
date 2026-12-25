@@ -7,6 +7,9 @@ enum class ReserveOutcome {
     RESERVED,
     COOLDOWN,
     QUEUE_FULL,
+
+    /** Photos that could not be sent wait for the user to retry or discard them. */
+    PAUSED,
 }
 
 data class CaptureReservation(
@@ -23,6 +26,7 @@ data class EnqueueResult(
 data class CaptureQueueSnapshot(
     val hardwareCapturesPending: Int = 0,
     val queuedUploadCount: Int = 0,
+    val paused: Boolean = false,
 ) {
     val totalPending: Int
         get() = hardwareCapturesPending + queuedUploadCount
@@ -44,11 +48,23 @@ class CaptureQueue<T>(
     private var hardwarePendingCount = 0
     private var activeWorkerItem = false
     private var workerRunning = false
+    private var paused = false
     private var hasAcceptedTap = false
     private var lastAcceptedTapElapsedMs = 0L
     private var sessionGeneration = 0L
 
+    private val total: Int
+        get() = hardwarePendingCount + pendingItems.size + if (activeWorkerItem) 1 else 0
+
+    /** A pause without photos would refuse new shots with nothing to retry or discard. */
+    private fun endPauseIfEmpty() {
+        if (total == 0) paused = false
+    }
+
     fun tryReserveCapture(nowElapsedMs: Long): CaptureReservation = synchronized(lock) {
+        if (paused) {
+            return@synchronized CaptureReservation(outcome = ReserveOutcome.PAUSED)
+        }
         if (hasAcceptedTap) {
             val elapsed = nowElapsedMs - lastAcceptedTapElapsedMs
             if (elapsed in 0L until cooldownMs) {
@@ -58,8 +74,7 @@ class CaptureQueue<T>(
                 )
             }
         }
-        val currentTotal = hardwarePendingCount + pendingItems.size + if (activeWorkerItem) 1 else 0
-        if (currentTotal >= maxQueueSize) {
+        if (total >= maxQueueSize) {
             return@synchronized CaptureReservation(outcome = ReserveOutcome.QUEUE_FULL)
         }
         hasAcceptedTap = true
@@ -76,8 +91,8 @@ class CaptureQueue<T>(
             hardwarePendingCount -= 1
         }
         pendingItems.addLast(item)
-        val shouldStart = !workerRunning
-        workerRunning = true
+        val shouldStart = !workerRunning && !paused
+        if (shouldStart) workerRunning = true
         EnqueueResult(accepted = true, shouldStartWorker = shouldStart)
     }
 
@@ -86,11 +101,40 @@ class CaptureQueue<T>(
             if (generation == sessionGeneration && hardwarePendingCount > 0) {
                 hardwarePendingCount -= 1
             }
+            endPauseIfEmpty()
         }
     }
 
+    /** Stops handing out items. Captures that are already running may still join. */
+    fun pause() {
+        synchronized(lock) {
+            paused = true
+            endPauseIfEmpty()
+        }
+    }
+
+    /**
+     * Puts the item the worker holds back in front and pauses. Returns false if the queue was drained
+     * in the meantime; the caller then still owns the item.
+     */
+    fun requeueAndPause(item: T): Boolean = synchronized(lock) {
+        if (!activeWorkerItem) return@synchronized false
+        activeWorkerItem = false
+        pendingItems.addFirst(item)
+        paused = true
+        true
+    }
+
+    /** Ends a pause. Returns true if the caller must start a worker. */
+    fun resume(): Boolean = synchronized(lock) {
+        paused = false
+        val shouldStart = pendingItems.isNotEmpty() && !workerRunning
+        if (shouldStart) workerRunning = true
+        shouldStart
+    }
+
     fun pollNextOrStopWorker(): T? = synchronized(lock) {
-        val next = pendingItems.removeFirstOrNull()
+        val next = if (paused) null else pendingItems.removeFirstOrNull()
         if (next == null) {
             activeWorkerItem = false
             workerRunning = false
@@ -104,6 +148,7 @@ class CaptureQueue<T>(
     fun finishCurrentItem() {
         synchronized(lock) {
             activeWorkerItem = false
+            endPauseIfEmpty()
         }
     }
 
@@ -126,6 +171,7 @@ class CaptureQueue<T>(
             hardwarePendingCount = 0
             activeWorkerItem = false
             workerRunning = false
+            paused = false
             toWipe = pendingItems.toList()
             pendingItems.clear()
         }
@@ -145,6 +191,7 @@ class CaptureQueue<T>(
         CaptureQueueSnapshot(
             hardwareCapturesPending = hardwarePendingCount,
             queuedUploadCount = pendingItems.size + if (activeWorkerItem) 1 else 0,
+            paused = paused,
         )
     }
 }

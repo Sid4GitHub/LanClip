@@ -2,9 +2,11 @@ package com.lanclip.app.network
 
 import android.net.Network
 import com.lanclip.app.crypto.FrameCipher
+import com.lanclip.app.crypto.HostHello
 import com.lanclip.app.crypto.HybridKemHandshake
 import com.lanclip.app.crypto.PairedSession
 import com.lanclip.app.crypto.PairingQrData
+import com.lanclip.app.crypto.ResponseCipher
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -12,6 +14,7 @@ import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.Dns
+import okhttp3.EventListener
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
@@ -21,6 +24,7 @@ import okhttp3.Response
 import org.json.JSONObject
 import java.io.IOException
 import java.net.InetAddress
+import java.security.SecureRandom
 import java.util.Arrays
 import java.util.concurrent.TimeUnit
 import javax.net.SocketFactory
@@ -35,10 +39,26 @@ enum class RequestTimeoutKind {
 
 data class HandshakeOutcome(
     val session: PairedSession,
-    val maxImageKb: Int?,
-    val hostAudioEnabled: Boolean = false,
-    val hostAudioWriteEnabled: Boolean = false,
+    val hello: HostHello,
 )
+
+/** An HTTP answer that carries no proof of who sent it. Only good for choosing a message. */
+enum class HostErrorKind(val message: String) {
+    BUSY("PC is busy — try again in a moment"),
+    RATE_LIMITED("PC refused too many attempts — try again in a minute"),
+    REPLAY_REJECTED("PC refused an outdated request — try again"),
+    OTHER("PC answered with an error — try again"),
+    ;
+
+    companion object {
+        fun of(httpCode: Int): HostErrorKind = when (httpCode) {
+            409 -> REPLAY_REJECTED
+            429 -> RATE_LIMITED
+            503 -> BUSY
+            else -> OTHER
+        }
+    }
+}
 
 sealed class PingResult {
     data class Connected(
@@ -46,9 +66,16 @@ sealed class PingResult {
         val maxImageKb: Int?,
         val hostAudioEnabled: Boolean = false,
         val hostAudioWriteEnabled: Boolean = false,
+        /** Where the PC says it can be reached. */
+        val endpoint: Endpoint? = null,
     ) : PingResult()
-    data object SessionExpired : PingResult()
+
+    /** Something answered, but could not prove it is the paired PC. */
+    data object Unverified : PingResult()
     data class Forbidden(val reason: String) : PingResult()
+    data class HostError(val kind: HostErrorKind) : PingResult()
+
+    /** No HTTP answer at all. */
     data object Unreachable : PingResult()
 }
 
@@ -57,16 +84,180 @@ sealed class ImageSendResult {
         val status: String,
         val maxImageKb: Int?,
         val audioStatus: String? = null,
+        /** Host settings after the delivery. Null from a 2.0.0 host, like everything below. */
+        val mode: String? = null,
+        val audioEnabled: Boolean? = null,
+        val audioWriteEnabled: Boolean? = null,
+        val imageStatus: String? = null,
+        val textStatus: String? = null,
+        val copyReason: String? = null,
     ) : ImageSendResult()
-    data object SessionExpired : ImageSendResult()
+
+    /** Something answered, but could not prove it is the paired PC. */
+    data object Unverified : ImageSendResult()
+
+    /** The whole frame was sent, but no answer arrived. It may have been delivered. */
+    data object Unconfirmed : ImageSendResult()
     data class Rejected(val message: String, val errorCode: String? = null) : ImageSendResult()
+    data class HostError(val kind: HostErrorKind) : ImageSendResult()
+
+    /** No HTTP answer, and the frame was not sent completely. */
     data object Unreachable : ImageSendResult()
 }
 
-class LanClipClient {
+/**
+ * Turns raw answers into results. Only an answer sealed by the PC is believed. Anyone on the LAN can
+ * fake a plain one, so its HTTP code is used as a hint and its text is never shown.
+ */
+internal object ResponseReader {
+    const val ROUTE_HANDSHAKE = "/v2/handshake"
+    const val ROUTE_PING = "/v2/ping"
+    const val ROUTE_IMAGE = "/v2/image"
+    const val ROUTE_UNPAIR = "/v2/unpair"
+
+    fun ping(httpCode: Int, answer: ByteArray, session: PairedSession, seqNum: Long): PingResult {
+        val verified = ResponseCipher.open(answer, session.keys.s2c, session.sid, seqNum, ROUTE_PING)
+            ?: return if (httpCode == 401) {
+                PingResult.Unverified
+            } else {
+                PingResult.HostError(HostErrorKind.of(httpCode))
+            }
+        val json = jsonOrNull(verified.body) ?: return PingResult.HostError(HostErrorKind.OTHER)
+        if (verified.status != 200) {
+            return PingResult.Forbidden(errorOf(json, "Rejected (${verified.status})").second)
+        }
+        return PingResult.Connected(
+            hostMode = json.optString("mode", "copy_only"),
+            maxImageKb = HybridKemHandshake.parseMaxImageKb(json),
+            hostAudioEnabled = json.optBoolean("audio_enabled", false),
+            hostAudioWriteEnabled = json.optBoolean("audio_write_enabled", false),
+            endpoint = json.optString("ip").ifBlank { null }?.let { Endpoint(it, json.optInt("port")) },
+        )
+    }
+
+    fun send(httpCode: Int, answer: ByteArray, session: PairedSession, seqNum: Long): ImageSendResult {
+        val verified = ResponseCipher.open(answer, session.keys.s2c, session.sid, seqNum, ROUTE_IMAGE)
+            ?: return when (httpCode) {
+                401 -> ImageSendResult.Unverified
+                413 -> ImageSendResult.Rejected("File is too large", errorCode = "TOO_LARGE")
+                else -> ImageSendResult.HostError(HostErrorKind.of(httpCode))
+            }
+        val json = jsonOrNull(verified.body) ?: return ImageSendResult.HostError(HostErrorKind.OTHER)
+        // The PC was unpaired while it worked on this item.
+        if (verified.status == 401) return ImageSendResult.Unverified
+        if (verified.status != 200) {
+            val (code, message) = errorOf(json, "Rejected (${verified.status})")
+            return ImageSendResult.Rejected(message = message, errorCode = code)
+        }
+        return ImageSendResult.Success(
+            status = json.optString("status", "copied"),
+            maxImageKb = HybridKemHandshake.parseMaxImageKb(json),
+            audioStatus = json.textOrNull("audio_status"),
+            mode = json.textOrNull("mode"),
+            audioEnabled = json.flagOrNull("audio_enabled"),
+            audioWriteEnabled = json.flagOrNull("audio_write_enabled"),
+            imageStatus = json.textOrNull("image_status"),
+            textStatus = json.textOrNull("text_status"),
+            copyReason = json.textOrNull("copy_reason"),
+        )
+    }
+
+    /** True only if the PC proved that it removed the pairing. */
+    fun unpaired(answer: ByteArray, session: PairedSession, seqNum: Long): Boolean =
+        ResponseCipher.open(answer, session.keys.s2c, session.sid, seqNum, ROUTE_UNPAIR)?.status == 200
+
+    private fun JSONObject.textOrNull(name: String): String? =
+        if (isNull(name)) null else optString(name).ifBlank { null }
+
+    private fun JSONObject.flagOrNull(name: String): Boolean? = if (isNull(name)) null else optBoolean(name)
+
+    fun jsonOrNull(text: String): JSONObject? = runCatching { JSONObject(text) }.getOrNull()
+
+    fun errorOf(json: JSONObject?, fallback: String): Pair<String?, String> {
+        val code = json?.optString("error")?.ifBlank { null }
+        return code to (json?.optString("message")?.ifBlank { null } ?: code ?: fallback)
+    }
+}
+
+/** Notes whether the whole request left the phone, which decides if a lost answer matters. */
+private class SentListener : EventListener() {
+    @Volatile
+    var bodySent = false
+
+    override fun requestBodyEnd(call: Call, byteCount: Long) {
+        bodySent = true
+    }
+}
+
+object DeliveryId {
+    private const val LEN = 16
+
+    fun random(): ByteArray = ByteArray(LEN).also { SecureRandom().nextBytes(it) }
+}
+
+/**
+ * Delivers [bytes] under one ID, trying once more if the first answer was lost. The PC answers a
+ * repeated ID with the first result, so nothing is pasted twice. Wipes its own copy only.
+ */
+internal suspend fun deliverOnce(
+    bytes: ByteArray,
+    id: ByteArray = DeliveryId.random(),
+    attempt: suspend (ByteArray) -> ImageSendResult?,
+): ImageSendResult? {
+    val tagged = id + bytes
+    try {
+        val first = attempt(tagged)
+        if (first != ImageSendResult.Unconfirmed) return first
+        // The first copy may have arrived, so a failed retry leaves the outcome unknown.
+        return when (val second = attempt(tagged)) {
+            ImageSendResult.Unreachable, is ImageSendResult.HostError -> ImageSendResult.Unconfirmed
+            else -> second
+        }
+    } finally {
+        Arrays.fill(tagged, 0.toByte())
+    }
+}
+
+/**
+ * Runs [block] again once if the network failed. The PC may have accepted a request whose answer
+ * was lost, so callers must send identical bytes both times.
+ */
+internal suspend fun <T> retryOnceOnIoFailure(block: suspend () -> T): T =
+    try {
+        block()
+    } catch (_: IOException) {
+        block()
+    }
+
+/** Requests to the PC. */
+interface HostLink {
+    suspend fun performHandshake(wifiNetwork: Network, qrData: PairingQrData, clientName: String): Result<HandshakeOutcome>
+    suspend fun ping(wifiNetwork: Network, session: PairedSession, seqNum: Long): PingResult
+
+    /** [plaintext] starts with the delivery ID. The caller keeps and wipes it. */
+    suspend fun sendMedia(
+        wifiNetwork: Network,
+        session: PairedSession,
+        seqNum: Long,
+        flag: Byte,
+        plaintext: ByteArray,
+    ): ImageSendResult
+
+    /** Asks the PC to forget this phone. False if it did not confirm, for any reason. */
+    suspend fun unpair(wifiNetwork: Network, session: PairedSession, seqNum: Long): Boolean
+
+    fun resetConnectionPool()
+    fun shutdown()
+}
+
+class LanClipClient(
+    private val appVersion: String,
+    private val socketFactoryFor: (Network) -> SocketFactory = { it.socketFactory },
+) : HostLink {
     companion object {
         private const val CLIENT_HEADER = "X-LanClip-Client"
         private const val CLIENT_VALUE = "android-v1"
+        private const val MAX_ANSWER_BYTES = 64L * 1024L
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
         private val BINARY_MEDIA = "application/octet-stream".toMediaType()
     }
@@ -96,7 +287,7 @@ class LanClipClient {
             if (handle != lastNetworkHandle || lastSocketFactory == null) {
                 baseClient.connectionPool.evictAll()
                 lastNetworkHandle = handle
-                lastSocketFactory = wifiNetwork.socketFactory
+                lastSocketFactory = socketFactoryFor(wifiNetwork)
             }
             checkNotNull(lastSocketFactory)
         }
@@ -145,11 +336,11 @@ class LanClipClient {
         )
     }
 
-    fun resetConnectionPool() {
+    override fun resetConnectionPool() {
         baseClient.connectionPool.evictAll()
     }
 
-    fun shutdown() {
+    override fun shutdown() {
         synchronized(clientLock) {
             lastNetworkHandle = -1L
             lastSocketFactory = null
@@ -159,41 +350,32 @@ class LanClipClient {
         baseClient.dispatcher.executorService.shutdown()
     }
 
-    suspend fun performHandshake(
+    override suspend fun performHandshake(
         wifiNetwork: Network,
         qrData: PairingQrData,
         clientName: String,
     ): Result<HandshakeOutcome> = withContext(Dispatchers.IO) {
         Rfc1918Validator.requireRfc1918(qrData.ip, qrData.port)
-        val prepared = HybridKemHandshake.prepareClientHandshake(qrData, clientName)
+        val prepared = HybridKemHandshake.prepareClientHandshake(qrData, clientName, appVersion)
         try {
             val client = buildWifiClient(wifiNetwork, RequestTimeoutKind.IMAGE)
             val request = Request.Builder()
-                .url("http://${qrData.ip}:${qrData.port}/v1/handshake")
+                .url("http://${qrData.ip}:${qrData.port}${ResponseReader.ROUTE_HANDSHAKE}")
                 .header(CLIENT_HEADER, CLIENT_VALUE)
                 .post(prepared.requestJson.toRequestBody(JSON_MEDIA))
                 .build()
 
-            client.newCall(request).awaitResponse().use { resp ->
-                val body = resp.body.string()
-                if (!resp.isSuccessful) {
-                    val msg = parseErrorMessage(body, "HTTP ${resp.code}")
-                    return@withContext Result.failure(IllegalStateException(msg))
+            val (code, body) = retryOnceOnIoFailure {
+                client.newCall(request).awaitResponse().use {
+                    it.code to String(it.peekBody(MAX_ANSWER_BYTES).bytes(), Charsets.UTF_8)
                 }
-                val session = HybridKemHandshake.verifyServerProof(prepared, body)
-                val json = JSONObject(body)
-                val maxImageKb = parseMaxImageKb(json)
-                val hostAudioEnabled = json.optBoolean("audio_enabled", false)
-                val hostAudioWriteEnabled = json.optBoolean("audio_write_enabled", false)
-                Result.success(
-                    HandshakeOutcome(
-                        session = session,
-                        maxImageKb = maxImageKb,
-                        hostAudioEnabled = hostAudioEnabled,
-                        hostAudioWriteEnabled = hostAudioWriteEnabled,
-                    )
-                )
             }
+            if (code !in 200..299) {
+                val message = ResponseReader.errorOf(ResponseReader.jsonOrNull(body), "HTTP $code").second
+                return@withContext Result.failure(IllegalStateException(message))
+            }
+            val (session, hello) = HybridKemHandshake.verifyServerProof(prepared, body)
+            Result.success(HandshakeOutcome(session, hello))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -203,140 +385,102 @@ class LanClipClient {
         }
     }
 
-    suspend fun ping(
+    override suspend fun ping(
         wifiNetwork: Network,
         session: PairedSession,
         seqNum: Long,
     ): PingResult = withContext(Dispatchers.IO) {
-        var frame: ByteArray? = null
         try {
-            Rfc1918Validator.requireRfc1918(session.ip, session.port)
-            val builtFrame = FrameCipher.buildEncryptedFrame(
-                flags = FrameCipher.FLAG_PING,
-                sid = session.sid,
+            val (code, answer) = post(
+                client = buildWifiClient(wifiNetwork, RequestTimeoutKind.PING),
+                route = ResponseReader.ROUTE_PING,
+                session = session,
                 seqNum = seqNum,
-                kC2s = session.kC2s,
+                flag = FrameCipher.FLAG_PING,
                 plaintext = ByteArray(0),
             )
-            frame = builtFrame
-            val client = buildWifiClient(wifiNetwork, RequestTimeoutKind.PING)
-            val request = Request.Builder()
-                .url("http://${session.ip}:${session.port}/v1/ping")
-                .header(CLIENT_HEADER, CLIENT_VALUE)
-                .post(builtFrame.toRequestBody(BINARY_MEDIA))
-                .build()
-
-            client.newCall(request).awaitResponse().use { resp ->
-                val body = resp.body.string()
-                when (resp.code) {
-                    200 -> {
-                        val json = JSONObject(body)
-                        val mode = json.optString("mode", "copy_only")
-                        val maxImageKb = parseMaxImageKb(json)
-                        val hostAudioEnabled = json.optBoolean("audio_enabled", false)
-                        val hostAudioWriteEnabled = json.optBoolean("audio_write_enabled", false)
-                        PingResult.Connected(
-                            hostMode = mode,
-                            maxImageKb = maxImageKb,
-                            hostAudioEnabled = hostAudioEnabled,
-                            hostAudioWriteEnabled = hostAudioWriteEnabled,
-                        )
-                    }
-                    401 -> PingResult.SessionExpired
-                    403 -> PingResult.Forbidden(parseErrorMessage(body, "Forbidden"))
-                    else -> PingResult.Unreachable
-                }
-            }
+            ResponseReader.ping(code, answer, session, seqNum)
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
             PingResult.Unreachable
-        } finally {
-            frame?.let { Arrays.fill(it, 0.toByte()) }
         }
     }
 
-    suspend fun sendImage(
+    override suspend fun sendMedia(
         wifiNetwork: Network,
         session: PairedSession,
         seqNum: Long,
-        imageFlag: Byte,
-        compressedPlaintext: ByteArray,
+        flag: Byte,
+        plaintext: ByteArray,
     ): ImageSendResult = withContext(Dispatchers.IO) {
-        var frame: ByteArray? = null
+        val sent = SentListener()
         try {
-            Rfc1918Validator.requireRfc1918(session.ip, session.port)
-            val builtFrame = FrameCipher.buildEncryptedFrame(
-                flags = imageFlag,
-                sid = session.sid,
+            val hasAudio = flag == FrameCipher.FLAG_AUDIO_WAV || flag == FrameCipher.FLAG_BUNDLE_MEDIA
+            val timeoutKind = if (hasAudio) RequestTimeoutKind.AUDIO_OR_BUNDLE else RequestTimeoutKind.IMAGE
+            val (code, answer) = post(
+                client = buildWifiClient(wifiNetwork, timeoutKind).newBuilder().eventListener(sent).build(),
+                route = ResponseReader.ROUTE_IMAGE,
+                session = session,
                 seqNum = seqNum,
-                kC2s = session.kC2s,
-                plaintext = compressedPlaintext,
+                flag = flag,
+                plaintext = plaintext,
             )
-            frame = builtFrame
-            val timeoutKind = if (
-                imageFlag == FrameCipher.FLAG_AUDIO_WAV ||
-                imageFlag == FrameCipher.FLAG_BUNDLE_MEDIA
-            ) {
-                RequestTimeoutKind.AUDIO_OR_BUNDLE
-            } else {
-                RequestTimeoutKind.IMAGE
-            }
-            val client = buildWifiClient(wifiNetwork, timeoutKind)
-            val request = Request.Builder()
-                .url("http://${session.ip}:${session.port}/v1/image")
-                .header(CLIENT_HEADER, CLIENT_VALUE)
-                .post(builtFrame.toRequestBody(BINARY_MEDIA))
-                .build()
-
-            client.newCall(request).awaitResponse().use { resp ->
-                val body = resp.body.string()
-                when (resp.code) {
-                    200 -> {
-                        val json = JSONObject(body)
-                        val status = json.optString("status", "copied")
-                        val maxImageKb = parseMaxImageKb(json)
-                        val audioStatus = if (json.has("audio_status") && !json.isNull("audio_status")) {
-                            json.optString("audio_status").ifBlank { null }
-                        } else {
-                            null
-                        }
-                        ImageSendResult.Success(status, maxImageKb, audioStatus)
-                    }
-                    401 -> ImageSendResult.SessionExpired
-                    403, 409, 413, 429, 400, 502, 503 -> {
-                        val (code, msg) = parseErrorCodeAndMessage(body, "Rejected (${resp.code})")
-                        ImageSendResult.Rejected(message = msg, errorCode = code)
-                    }
-                    else -> ImageSendResult.Unreachable
-                }
-            }
+            ResponseReader.send(code, answer, session, seqNum)
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
-            ImageSendResult.Unreachable
-        } finally {
-            frame?.let { Arrays.fill(it, 0.toByte()) }
+            if (sent.bodySent) ImageSendResult.Unconfirmed else ImageSendResult.Unreachable
         }
     }
 
-    private fun parseMaxImageKb(json: JSONObject): Int? {
-        if (!json.has("max_image_kb") || json.isNull("max_image_kb")) return null
-        return json.optInt("max_image_kb", -1).takeIf { it > 0 }?.coerceIn(50, 2900)
-    }
-
-    private fun parseErrorCodeAndMessage(body: String, fallback: String): Pair<String?, String> {
-        return try {
-            val json = JSONObject(body)
-            val code = json.optString("error").ifBlank { null }
-            val msg = json.optString("message").ifBlank { code ?: fallback }
-            code to msg
+    override suspend fun unpair(
+        wifiNetwork: Network,
+        session: PairedSession,
+        seqNum: Long,
+    ): Boolean = withContext(Dispatchers.IO) {
+        try {
+            val (_, answer) = post(
+                client = buildWifiClient(wifiNetwork, RequestTimeoutKind.PING),
+                route = ResponseReader.ROUTE_UNPAIR,
+                session = session,
+                seqNum = seqNum,
+                flag = FrameCipher.FLAG_UNPAIR,
+                plaintext = ByteArray(0),
+            )
+            ResponseReader.unpaired(answer, session, seqNum)
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
-            null to fallback
+            false
         }
     }
 
-    private fun parseErrorMessage(body: String, fallback: String): String {
-        return parseErrorCodeAndMessage(body, fallback).second
+    private suspend fun post(
+        client: OkHttpClient,
+        route: String,
+        session: PairedSession,
+        seqNum: Long,
+        flag: Byte,
+        plaintext: ByteArray,
+    ): Pair<Int, ByteArray> {
+        Rfc1918Validator.requireRfc1918(session.ip, session.port)
+        val frame = FrameCipher.buildEncryptedFrame(
+            flags = flag,
+            sid = session.sid,
+            seqNum = seqNum,
+            kC2s = session.keys.c2s,
+            plaintext = plaintext,
+        )
+        try {
+            val request = Request.Builder()
+                .url("http://${session.ip}:${session.port}$route")
+                .header(CLIENT_HEADER, CLIENT_VALUE)
+                .post(frame.toRequestBody(BINARY_MEDIA))
+                .build()
+            return client.newCall(request).awaitResponse().use { it.code to it.peekBody(MAX_ANSWER_BYTES).bytes() }
+        } finally {
+            Arrays.fill(frame, 0.toByte())
+        }
     }
 }

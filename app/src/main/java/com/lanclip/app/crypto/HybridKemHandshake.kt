@@ -2,11 +2,8 @@ package com.lanclip.app.crypto
 
 import com.lanclip.app.network.Rfc1918Validator
 import org.bouncycastle.crypto.agreement.X25519Agreement
-import org.bouncycastle.crypto.digests.SHA256Digest
-import org.bouncycastle.crypto.generators.HKDFBytesGenerator
 import org.bouncycastle.crypto.generators.X25519KeyPairGenerator
 import org.bouncycastle.crypto.kems.MLKEMGenerator
-import org.bouncycastle.crypto.params.HKDFParameters
 import org.bouncycastle.crypto.params.MLKEMParameters
 import org.bouncycastle.crypto.params.MLKEMPublicKeyParameters
 import org.bouncycastle.crypto.params.X25519KeyGenerationParameters
@@ -32,24 +29,32 @@ data class PairingQrData(
     val pkX25519Server: ByteArray,
     val ekKemServer: ByteArray,
     val expiresUnix: Long,
+    /** Expired by this phone's clock. Only a hint: the PC enforces the limit with its own clock. */
+    val looksExpired: Boolean = false,
 )
 
-data class PreparedHandshake(
+class PreparedHandshake(
     val qrData: PairingQrData,
     val requestJson: String,
     val transcriptHash: ByteArray,
-    val kC2s: ByteArray,
-    val kS2c: ByteArray,
+    val keys: SessionKeys.Handshake,
 ) {
     fun wipeSecrets() {
-        Arrays.fill(kC2s, 0.toByte())
-        Arrays.fill(kS2c, 0.toByte())
+        keys.wipe()
         Arrays.fill(transcriptHash, 0.toByte())
     }
 }
 
+/** Settings the PC sent inside its encrypted proof. */
+data class HostHello(
+    val appVersion: String,
+    val mode: String,
+    val maxImageKb: Int?,
+    val audioEnabled: Boolean,
+    val audioWriteEnabled: Boolean,
+)
 object HybridKemHandshake {
-    const val PROTOCOL_VERSION = 1
+    const val PROTOCOL_VERSION = SessionKeys.VERSION
     const val SID_LEN = 16
     const val X25519_KEY_LEN = 32
     const val MLKEM768_EK_LEN = 1184
@@ -57,17 +62,13 @@ object HybridKemHandshake {
     const val SHARED_SECRET_LEN = 32
     const val NONCE_LEN = 12
 
-    private val HKDF_INFO_C2S = "lanclip-v1-c2s".toByteArray(Charsets.US_ASCII)
-    private val HKDF_INFO_S2C = "lanclip-v1-s2c".toByteArray(Charsets.US_ASCII)
-    private val CLIENT_PROOF_PLAINTEXT = "HANDSHAKE_OK".toByteArray(Charsets.US_ASCII)
-    private val SERVER_PROOF_PLAINTEXT = "HANDSHAKE_ACK".toByteArray(Charsets.US_ASCII)
-
     private val secureRandom = SecureRandom()
 
     fun parseQrJson(rawJson: String, nowUnixSeconds: Long = System.currentTimeMillis() / 1000L): PairingQrData {
         val obj = JSONObject(rawJson)
         val version = obj.getInt("v")
-        require(version == PROTOCOL_VERSION) { "Unsupported pairing version: $version" }
+        require(version >= PROTOCOL_VERSION) { "Update LanClip on your PC, then scan again" }
+        require(version == PROTOCOL_VERSION) { "Update LanClip on this phone, then scan again" }
 
         val host = obj.getString("host").trim()
         require(host.isNotEmpty()) { "Missing host name" }
@@ -77,7 +78,6 @@ object HybridKemHandshake {
         Rfc1918Validator.requireRfc1918(ip, port)
 
         val exp = obj.getLong("exp")
-        require(exp >= nowUnixSeconds) { "Pairing QR code has expired" }
 
         val decoder = Base64.getUrlDecoder()
         val sid = decoder.decode(obj.getString("sid"))
@@ -97,10 +97,15 @@ object HybridKemHandshake {
             pkX25519Server = x25519,
             ekKemServer = kem,
             expiresUnix = exp,
+            looksExpired = exp < nowUnixSeconds,
         )
     }
 
-    fun prepareClientHandshake(qr: PairingQrData, clientName: String): PreparedHandshake {
+    fun prepareClientHandshake(
+        qr: PairingQrData,
+        clientName: String,
+        appVersion: String,
+    ): PreparedHandshake {
         // 1. Ephemeral X25519 keypair + DH shared secret
         val xGen = X25519KeyPairGenerator().apply {
             init(X25519KeyGenerationParameters(secureRandom))
@@ -137,10 +142,14 @@ object HybridKemHandshake {
                 ctKem = ctKem,
             )
 
-            val (kC2s, kS2c) = deriveSessionKeys(qr.sid, transcriptHash, ssKem, ssX25519)
+            val keys = SessionKeys.deriveHandshake(qr.sid, transcriptHash, ssKem, ssX25519)
+            val hello = JSONObject().apply {
+                put("client_name", clientName.take(48).ifBlank { "Android" })
+                put("app_version", appVersion.take(24))
+            }.toString().toByteArray(Charsets.UTF_8)
 
             val clientNonce = ByteArray(NONCE_LEN).also { secureRandom.nextBytes(it) }
-            val clientProof = aesGcmEncrypt(kC2s, clientNonce, CLIENT_PROOF_PLAINTEXT, transcriptHash)
+            val clientProof = aesGcmEncrypt(keys.proofC2s, clientNonce, hello, transcriptHash)
 
             val b64 = Base64.getUrlEncoder().withoutPadding()
             val reqJson = try {
@@ -148,7 +157,6 @@ object HybridKemHandshake {
                     put("sid", b64.encodeToString(qr.sid))
                     put("pk_x25519_c", b64.encodeToString(pkClientX))
                     put("ct_kem", b64.encodeToString(ctKem))
-                    put("client_name", clientName.take(48).ifBlank { "Android" })
                     put("client_nonce", b64.encodeToString(clientNonce))
                     put("client_proof", b64.encodeToString(clientProof))
                 }.toString()
@@ -161,8 +169,7 @@ object HybridKemHandshake {
                 qrData = qr,
                 requestJson = reqJson,
                 transcriptHash = transcriptHash,
-                kC2s = kC2s,
-                kS2c = kS2c,
+                keys = keys,
             )
         } finally {
             Arrays.fill(ssX25519, 0.toByte())
@@ -171,38 +178,46 @@ object HybridKemHandshake {
         }
     }
 
-    fun verifyServerProof(prepared: PreparedHandshake, responseJson: String): PairedSession {
+    /** Throws unless the PC proved it holds the keys from the scanned QR code. */
+    fun verifyServerProof(prepared: PreparedHandshake, responseJson: String): Pair<PairedSession, HostHello> {
         val obj = JSONObject(responseJson)
         val decoder = Base64.getUrlDecoder()
         val serverNonce = decoder.decode(obj.getString("server_nonce"))
         val serverProof = decoder.decode(obj.getString("server_proof"))
-
         require(serverNonce.size == NONCE_LEN) { "Invalid server_nonce length" }
-        require(serverProof.size == SERVER_PROOF_PLAINTEXT.size + 16) { "Invalid server_proof length" }
 
-        val decrypted = aesGcmDecrypt(
-            key = prepared.kS2c,
-            nonce = serverNonce,
-            ciphertextAndTag = serverProof,
-            aad = prepared.transcriptHash,
+        val hello = JSONObject(
+            String(
+                aesGcmDecrypt(
+                    key = prepared.keys.proofS2c,
+                    nonce = serverNonce,
+                    ciphertextAndTag = serverProof,
+                    aad = prepared.transcriptHash,
+                ),
+                Charsets.UTF_8,
+            ),
         )
-        try {
-            require(MessageDigest.isEqual(decrypted, SERVER_PROOF_PLAINTEXT)) {
-                "Server proof content mismatch"
-            }
-        } finally {
-            Arrays.fill(decrypted, 0.toByte())
-        }
-
-        return PairedSession(
+        val session = PairedSession(
             host = prepared.qrData.host,
             ip = prepared.qrData.ip,
             port = prepared.qrData.port,
             sid = prepared.qrData.sid.copyOf(),
-            kC2s = prepared.kC2s.copyOf(),
-            kS2c = prepared.kS2c.copyOf(),
+            discoveryKey = prepared.keys.discovery.copyOf(),
+            keys = SessionKeys.firstEpoch(prepared.keys.chain),
             seqNum = 0L,
         )
+        return session to HostHello(
+            appVersion = hello.optString("app_version"),
+            mode = hello.optString("mode", "copy_only"),
+            maxImageKb = parseMaxImageKb(hello),
+            audioEnabled = hello.optBoolean("audio_enabled", false),
+            audioWriteEnabled = hello.optBoolean("audio_write_enabled", false),
+        )
+    }
+
+    internal fun parseMaxImageKb(json: JSONObject): Int? {
+        if (!json.has("max_image_kb") || json.isNull("max_image_kb")) return null
+        return json.optInt("max_image_kb", -1).takeIf { it > 0 }?.coerceIn(50, 2900)
     }
 
     fun computeTranscriptHash(
@@ -226,37 +241,6 @@ object HybridKemHandshake {
         digest.update(pkX25519Client)
         digest.update(ctKem)
         return digest.digest()
-    }
-
-    fun deriveSessionKeys(
-        sid: ByteArray,
-        transcriptHash: ByteArray,
-        ssKem: ByteArray,
-        ssX25519: ByteArray,
-    ): Pair<ByteArray, ByteArray> {
-        val salt = ByteArray(sid.size + transcriptHash.size)
-        val ikm = ByteArray(ssKem.size + ssX25519.size)
-        return try {
-            System.arraycopy(sid, 0, salt, 0, sid.size)
-            System.arraycopy(transcriptHash, 0, salt, sid.size, transcriptHash.size)
-            System.arraycopy(ssKem, 0, ikm, 0, ssKem.size)
-            System.arraycopy(ssX25519, 0, ikm, ssKem.size, ssX25519.size)
-
-            val kC2s = ByteArray(32)
-            val kS2c = ByteArray(32)
-            HKDFBytesGenerator(SHA256Digest()).apply {
-                init(HKDFParameters(ikm, salt, HKDF_INFO_C2S))
-                generateBytes(kC2s, 0, 32)
-            }
-            HKDFBytesGenerator(SHA256Digest()).apply {
-                init(HKDFParameters(ikm, salt, HKDF_INFO_S2C))
-                generateBytes(kS2c, 0, 32)
-            }
-            Pair(kC2s, kS2c)
-        } finally {
-            Arrays.fill(salt, 0.toByte())
-            Arrays.fill(ikm, 0.toByte())
-        }
     }
 
     internal fun aesGcmEncrypt(

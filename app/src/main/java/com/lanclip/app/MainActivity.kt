@@ -11,6 +11,8 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.PowerManager
 import android.os.SystemClock
+import android.provider.Settings
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -20,6 +22,7 @@ import androidx.activity.viewModels
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -76,7 +79,11 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
 
         wasScreenOffOrLocked = isDeviceLocked()
-        dispatchIncomingShareIntent(intent)
+        // A recreated activity, or one opened from Recents, still carries the old share.
+        val fromHistory = intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0
+        if (savedInstanceState == null && !fromHistory) {
+            dispatchIncomingShareIntent(intent)
+        }
 
         setContent {
             val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -175,6 +182,12 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
+            val openAppSettings = {
+                startActivity(
+                    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)),
+                )
+            }
+
             val lifecycleOwner = LocalLifecycleOwner.current
             DisposableEffect(lifecycleOwner) {
                 val observer = LifecycleEventObserver { _, event ->
@@ -203,6 +216,15 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
+            val blockScreenshots = uiState.shouldBlockScreenshots
+            LaunchedEffect(blockScreenshots) {
+                if (blockScreenshots) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                } else {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                }
+            }
+
             MaterialTheme(colorScheme = darkColorScheme()) {
                 LanClipScreen(
                     uiState = uiState,
@@ -221,6 +243,7 @@ class MainActivity : ComponentActivity() {
                     onToggleAudioEnabled = viewModel::setAudioEnabled,
                     onToggleCropCamera = viewModel::setCropAfterCameraCapture,
                     onToggleCropGallery = viewModel::setCropAfterGalleryShare,
+                    onToggleHideFromScreenshots = viewModel::setHideFromScreenshots,
                     onStartRecording = launchStartRecording,
                     onStopRecording = viewModel::stopAudioRecording,
                     onDiscardRecording = viewModel::discardAudioRecording,
@@ -231,6 +254,11 @@ class MainActivity : ComponentActivity() {
                     onQrInvalid = viewModel::onQrInvalid,
                     onRefreshStatus = viewModel::refreshConnectionStatus,
                     onUnpair = viewModel::unpairDevice,
+                    onOpenAppSettings = openAppSettings,
+                    onRetryUnsentPhotos = viewModel::retryUnsentPhotos,
+                    onDiscardUnsentPhotos = viewModel::discardUnsentPhotos,
+                    onReplaceWithShare = viewModel::replaceWithWaitingShare,
+                    onKeepEditing = viewModel::keepEditing,
                     captureExecutor = viewModel.captureExecutor,
                 )
             }
@@ -248,7 +276,7 @@ class MainActivity : ComponentActivity() {
                 this,
                 screenLockReceiver,
                 filter,
-                ContextCompat.RECEIVER_EXPORTED,
+                ContextCompat.RECEIVER_NOT_EXPORTED,
             )
             isUnlockReceiverRegistered = true
         }
@@ -333,7 +361,7 @@ class MainActivity : ComponentActivity() {
             ?: intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
         intent.action = null
         if (streamUri != null) {
-            viewModel.handleSharedImage(streamUri)
+            viewModel.handleSharedImage(streamUri.toString())
         }
     }
 }

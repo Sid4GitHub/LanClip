@@ -3,6 +3,7 @@ package com.lanclip.app
 import com.lanclip.app.crypto.FrameCipher
 import com.lanclip.app.crypto.HybridKemHandshake
 import com.lanclip.app.crypto.PairingQrData
+import com.lanclip.app.crypto.SessionKeys
 import org.bouncycastle.crypto.generators.MLKEMKeyPairGenerator
 import org.bouncycastle.crypto.kems.MLKEMExtractor
 import org.bouncycastle.crypto.params.MLKEMKeyGenerationParameters
@@ -34,7 +35,7 @@ class CryptoProtocolTest {
         val ssX = ByteArray(32) { 0x77 }
 
         val th = HybridKemHandshake.computeTranscriptHash(
-            version = 1,
+            version = 2,
             sid = sid,
             ip = ip,
             port = port,
@@ -43,33 +44,28 @@ class CryptoProtocolTest {
             pkX25519Client = pkC,
             ctKem = ctKem,
         )
-        assertEquals(
-            "81c37c4ccf16fc64b0c29be3f77ae318218d88d1fbc84ea2e83e8e1597869dd2",
-            th.toHex(),
-        )
+        assertEquals("00e84177ccd7c99877b37c5795ee94e1f04fb26392a344cbfc07e5fe3966147f", th.toHex())
 
-        val (kC2s, kS2c) = HybridKemHandshake.deriveSessionKeys(sid, th, ssKem, ssX)
-        assertEquals(
-            "e274d702c689ba01e005d75aa992a927cd58260596da357867f540c2c0002436",
-            kC2s.toHex(),
-        )
-        assertEquals(
-            "95782f7f9a9fc31deae63eef385257ecd85543083ea1f16cc0f2f30b247de328",
-            kS2c.toHex(),
-        )
-
-        val frame = FrameCipher.buildEncryptedFrame(
+        val chain = SessionKeys.deriveHandshake(sid, th, ssKem, ssX).chain
+        fun frame(seqNum: Long): String = FrameCipher.buildEncryptedFrame(
             flags = FrameCipher.FLAG_JPEG,
             sid = sid,
-            seqNum = 1L,
-            kC2s = kC2s,
+            seqNum = seqNum,
+            kC2s = SessionKeys.firstEpoch(chain).advanceTo(SessionKeys.epochOf(seqNum)).c2s,
             plaintext = "IMG".toByteArray(Charsets.US_ASCII),
             noncePrefixOverride = byteArrayOf(0xAA.toByte(), 0xBB.toByte(), 0xCC.toByte(), 0xDD.toByte()),
-        )
-        assertEquals(
-            "4c434c500101111111111111111111111111111111110000000000000001aabbccdd000000000000000100000013e687a79c709d2158e6d87dbb81a26fbdf48962",
-            frame.toHex(),
-        )
+        ).toHex()
+        assertEquals("4c434c500201111111111111111111111111111111110000000000000001aabbccdd0000000000000001000000132e6fe2471a688a666e26f62b512ac93136c283", frame(1L))
+        assertEquals("4c434c500201111111111111111111111111111111110000000000000101aabbccdd0000000000000101000000130ae38592a6d5915e69b001e6972516bd094c57", frame(257L))
+    }
+
+    @Test
+    fun qrFromAnotherProtocolVersionSaysWhichAppToUpdate() {
+        fun messageFor(version: Int): String? = assertThrows(IllegalArgumentException::class.java) {
+            HybridKemHandshake.parseQrJson("""{"v":$version}""", nowUnixSeconds = 1000L)
+        }.message
+        assertEquals("Update LanClip on your PC, then scan again", messageFor(1))
+        assertEquals("Update LanClip on this phone, then scan again", messageFor(3))
     }
 
     @Test
@@ -85,7 +81,7 @@ class CryptoProtocolTest {
         assertEquals(1184, pub.encoded.size)
 
         val qrData = PairingQrData(
-            version = 1,
+            version = 2,
             host = "WIN-TEST",
             ip = "192.168.1.42",
             port = 54821,
@@ -94,7 +90,7 @@ class CryptoProtocolTest {
             ekKemServer = pub.encoded,
             expiresUnix = 9999999999L,
         )
-        val prepared = HybridKemHandshake.prepareClientHandshake(qrData, "Pixel")
+        val prepared = HybridKemHandshake.prepareClientHandshake(qrData, "Pixel", "1.0")
         val reqObj = JSONObject(prepared.requestJson)
         val ctBytes = Base64.getUrlDecoder().decode(reqObj.getString("ct_kem"))
         assertEquals(1088, ctBytes.size)
@@ -108,19 +104,19 @@ class CryptoProtocolTest {
             flags = FrameCipher.FLAG_PING,
             sid = qrData.sid,
             seqNum = 1L,
-            kC2s = prepared.kC2s,
+            kC2s = SessionKeys.firstEpoch(prepared.keys.chain).c2s,
             plaintext = ByteArray(0),
         )
         assertEquals(62, pingFrame.size)
         prepared.wipeSecrets()
-        assertArrayEquals(ByteArray(32), prepared.kC2s)
+        assertArrayEquals(ByteArray(32), prepared.keys.chain)
     }
 
     @Test
-    fun parseQrRejectsExpiredOrNonPrivateIp() {
+    fun parseQrRejectsNonPrivateIpAndOnlyFlagsAnExpiredCode() {
         val b64 = Base64.getUrlEncoder().withoutPadding()
         val badIpJson = JSONObject().apply {
-            put("v", 1)
+            put("v", 2)
             put("host", "PC")
             put("ip", "8.8.8.8")
             put("port", 54821)
@@ -135,7 +131,7 @@ class CryptoProtocolTest {
         }
 
         val expiredJson = JSONObject().apply {
-            put("v", 1)
+            put("v", 2)
             put("host", "PC")
             put("ip", "192.168.1.42")
             put("port", 54821)
@@ -145,9 +141,9 @@ class CryptoProtocolTest {
             put("exp", 500L)
         }.toString()
 
-        assertThrows(IllegalArgumentException::class.java) {
-            HybridKemHandshake.parseQrJson(expiredJson, nowUnixSeconds = 1000L)
-        }
+        // The phone's clock may be wrong, so the PC decides.
+        assertEquals(true, HybridKemHandshake.parseQrJson(expiredJson, nowUnixSeconds = 1000L).looksExpired)
+        assertEquals(false, HybridKemHandshake.parseQrJson(expiredJson, nowUnixSeconds = 500L).looksExpired)
     }
 
     @Test
@@ -168,7 +164,7 @@ class CryptoProtocolTest {
             plaintext = "WAV".toByteArray(Charsets.US_ASCII),
             noncePrefixOverride = byteArrayOf(0x10, 0x20, 0x30, 0x40),
         )
-        assertEquals("4c434c500108", audioFrame.copyOfRange(0, 6).toHex())
+        assertEquals("4c434c500208", audioFrame.copyOfRange(0, 6).toHex())
         assertEquals(46 + 3 + 16, audioFrame.size)
 
         val bundleFrame = FrameCipher.buildEncryptedFrame(
@@ -179,7 +175,7 @@ class CryptoProtocolTest {
             plaintext = "BND".toByteArray(Charsets.US_ASCII),
             noncePrefixOverride = byteArrayOf(0x50, 0x60, 0x70, 0x80.toByte()),
         )
-        assertEquals("4c434c500110", bundleFrame.copyOfRange(0, 6).toHex())
+        assertEquals("4c434c500210", bundleFrame.copyOfRange(0, 6).toHex())
         assertEquals(46 + 3 + 16, bundleFrame.size)
     }
 }

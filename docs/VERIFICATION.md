@@ -30,7 +30,9 @@ Get-NetFirewallRule -DisplayName "LanClip Local Wi-Fi Bridge (Private)" | Format
 Run from `windows-host/`:
 
 ```powershell
-cargo test        # 37 tests across 12 modules
+cargo fmt --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked        # 94 tests; 4 more run only on request
 cargo build --release
 ```
 
@@ -41,7 +43,7 @@ Expected release binary: `windows-host\target\release\lanclip-host.exe` (subsyst
 Run from repository root:
 
 ```powershell
-.\gradlew.bat :app:testDebugUnitTest   # 61 JVM tests across 9 files
+.\gradlew.bat :app:testDebugUnitTest   # 113 JVM tests; 1 more runs only in the interop script
 .\gradlew.bat :app:assembleDebug
 .\gradlew.bat :app:assembleRelease      # R8-optimized signed APK (requires keystore.properties)
 ```
@@ -54,12 +56,34 @@ adb install -r app\build\outputs\apk\debug\app-debug.apk
 adb install -r app\build\outputs\apk\release\app-release.apk
 ```
 
+### 2.3 Other Checks
+
+```powershell
+.\scripts\interop-test.ps1                                       # real Kotlin client against the real host
+cd windows-host
+cargo deny check                                                 # licences, advisories, sources
+cargo test --release bench_image -- --ignored --nocapture        # image benchmark
+cargo test live_mdns -- --ignored                                # publishes a test record on the LAN
+cargo test busy_clipboard -- --ignored                           # replaces the current clipboard
+cargo +nightly fuzz run frame_header                             # also: media_envelope, wav
+```
+
+**UI tests:** use an emulator. `connectedDebugAndroidTest` runs on every attached device and removes the app afterwards, including its pairing.
+
+**After changing a Gradle dependency,** update the checksums and review the diff:
+
+```powershell
+.\gradlew.bat --write-verification-metadata sha256 :app:testDebugUnitTest :app:lintDebug :app:assembleRelease :app:assembleDebugAndroidTest
+```
+
+This records only this PC's build of `aapt2`. To build on Linux after an Android Gradle Plugin update, add the Linux one by hand.
+
 ---
 
 ## 3. Functional End-to-End Pairing & Clipboard Tests
 
 1. **Startup Safe Default:** Launch `lanclip-host.exe`. Verify the LanClip tray icon appears in the Windows notification area without stealing foreground focus, and confirm the tray menu has **Copy Only (Default)** checked and **Enable Notifications** checked (**Save Images to Documents\LanClip**, **Enable Audio Transcription (Groq)**, and **Write Audio Text with Image** default OFF).
-2. **QR Pairing & MAC Binding:**
+2. **QR Pairing:**
    - Click **Show Pairing QR** in the tray menu. Confirm a non-focus-stealing QR popup renders crisply with a 120-second countdown.
    - Open **LanClip** on Android, tap **Scan Pairing QR**, grant `CAMERA` permission, and point at the QR window.
    - Verify Android returns to **Standby Home** with the green status pill (`Connected: <HOST>`), the Windows QR window closes automatically, a Windows notification confirms pairing, and `%LOCALAPPDATA%\LanClip\session.bin` is created.
@@ -68,21 +92,21 @@ adb install -r app\build\outputs\apk\release\app-release.apk
    - Open the Android Gallery / Files app (`DCIM/` and `Pictures/`) and confirm zero captured photos were written to disk.
 4. **Copy & Auto-Paste Mode & Optional Archive:**
    - Select **Copy & Auto-Paste** (and optionally **Save Images to Documents\LanClip**) in the Windows tray menu.
-   - Place cursor focus inside a browser AI chat input (e.g., Gemini, ChatGPT, Claude) on Windows, capture a photo on Android, and confirm Android reports `"Pasted to PC"` while the image auto-pastes into the focused window (and saves under `Documents\LanClip\` when toggled ON).
+   - Place cursor focus inside a browser AI chat input (e.g., Gemini, ChatGPT, Claude) on Windows, capture a photo on Android, and confirm Android reports `"Paste sent to PC"` while the image auto-pastes into the focused window (and saves under `Documents\LanClip\` when toggled ON).
 5. **Reconnect on Resume/Unlock, Persistence & Unpair Flow:**
-   - Exit and restart `lanclip-host.exe` (or reboot Windows). Re-open LanClip or unlock the phone (`ACTION_USER_PRESENT`) and confirm the green `Connected` badge restores automatically via `/v1/ping` (**Copy Only (Default)** restored as safe default).
-   - Toggle **Enable Notifications** off in the tray menu and verify routine `/v1/ping` and `/v1/image` communications no longer raise toast banners.
-   - Click **Unpair Device** on Windows and verify `%LOCALAPPDATA%\LanClip\session.bin` is deleted and Android updates to `"Session Expired — Scan QR to Re-pair"`.
+   - Exit and restart `lanclip-host.exe` (or reboot Windows). Re-open LanClip or unlock the phone (`ACTION_USER_PRESENT`) and confirm the green `Connected` badge restores automatically via `/v2/ping` (**Copy Only (Default)** restored as safe default).
+   - Toggle **Enable Notifications** off in the tray menu and verify routine `/v2/ping` and `/v2/image` communications no longer raise toast banners.
+   - Click **Unpair Device** on Windows and verify `%LOCALAPPDATA%\LanClip\session.bin` is deleted and Android shows `"Could Not Verify PC"`. The phone keeps its keys until you scan a new QR code or unpair it there.
 
 ---
 
 ## 4. Security Hardening & Adversarial Verification
 
-Replace `<LAN_IP>` and `<PORT>` (default `54821`) with the bound address printed in `%LOCALAPPDATA%\LanClip\lanclip.log`.
+Replace `<LAN_IP>` and `<PORT>` (default `54821`) with the PC's address from `ipconfig` and the port from `%LOCALAPPDATA%\LanClip\lanclip.log`, which hides most of the address.
 
 1. **Browser Anti-CSRF (`Origin` / `Sec-Fetch-*` Rejection -> `403 Forbidden`):**
    ```powershell
-   curl.exe -i -X POST "http://<LAN_IP>:<PORT>/v1/ping" `
+   curl.exe -i -X POST "http://<LAN_IP>:<PORT>/v2/ping" `
      -H "Origin: https://evil.example" `
      -H "X-LanClip-Client: android-v1"
    ```
@@ -90,32 +114,29 @@ Replace `<LAN_IP>` and `<PORT>` (default `54821`) with the bound address printed
 
 2. **Missing Custom Client Header (`403 Forbidden`):**
    ```powershell
-   curl.exe -i -X POST "http://<LAN_IP>:<PORT>/v1/handshake" -d "{}"
+   curl.exe -i -X POST "http://<LAN_IP>:<PORT>/v2/handshake" -d "{}"
    ```
    Expected: `HTTP/1.1 403 Forbidden` (`FORBIDDEN_ORIGIN`).
 
-3. **Handshake Rejected After Pairing (`403 Forbidden`):**
+3. **Old Phone App (`426 Upgrade Required`):**
    ```powershell
-   curl.exe -i -X POST "http://<LAN_IP>:<PORT>/v1/handshake" `
-     -H "X-LanClip-Client: android-v1" `
-     -H "Content-Type: application/json" `
-     -d "{}"
+   curl.exe -i -X POST "http://<LAN_IP>:<PORT>/v1/ping" -H "X-LanClip-Client: android-v1"
    ```
-   Expected: `HTTP/1.1 403 Forbidden` (`ALREADY_PAIRED`).
+   Expected: `HTTP/1.1 426 Upgrade Required` (`UPDATE_REQUIRED`).
 
 4. **Disabled Mode Fail-Fast (`403 Forbidden`):**
-   - Switch tray menu to **Disabled** and tap the Android shutter button (or send `/v1/image` with `X-LanClip-Client: android-v1`).
-   - Expected: `HTTP/1.1 403 Forbidden` (`DISABLED`).
+   - Switch tray menu to **Disabled** and tap the Android shutter button .
+   - Expected: the phone shows "Host disabled on PC" and nothing reaches the clipboard. An unpaired sender gets `401`, not the mode.
 
 5. **Replay Attack & Tampering (`409 Conflict` / `400 Bad Request`):**
-   - Covered deterministically in `windows-host` automated unit tests (`cargo test`): replaying an identical `LCLP` `SeqNum` returns `409 Conflict` (`REPLAY_REJECTED`), and flipping any header or ciphertext byte returns `400 Bad Request`.
+   - Covered deterministically in `windows-host` automated unit tests (`cargo test`): replaying an identical `LCLP` `SeqNum` returns `409 Conflict` (`REPLAY_REJECTED`), and altered frames are refused. Altered, replayed and faked answers are covered in `ResponseReaderTest` and `SessionKeysTest`.
 
-6. **MAC Mismatch Forced Warning (`403 MAC_MISMATCH`):**
-   - With notifications **disabled** in the tray menu, send a request from a second LAN device on the same Wi-Fi subnet (`X-LanClip-Client: android-v1`) while paired to the first phone.
-   - Expected: Windows host returns `403 Forbidden` (`MAC_MISMATCH`) **and** pushes a Windows Security Warning toast notification despite routine notifications being disabled.
+6. **New Phone Address:**
+   - Change the phone's MAC address, for example by turning off the randomized MAC for this Wi-Fi, then reconnect and send a photo.
+   - Expected: the photo arrives, a security warning appears even with notifications off, and **Trust Phone's New Address** becomes available in the tray.
 
 7. **Pre-Auth Rate Limiting (`429 Too Many Requests`):**
-   - Send 6 consecutive invalid `/v1/handshake` or `/v1/ping` requests from the same LAN IP within 60 seconds; the 6th attempt returns `429 Too Many Requests` (`RATE_LIMITED`).
+   - Send 6 consecutive invalid `/v2/ping` requests from the same LAN IP within 60 seconds; the 6th attempt returns `429 Too Many Requests` (`RATE_LIMITED`).
 
 ---
 
@@ -151,3 +172,52 @@ Replace `<LAN_IP>` and `<PORT>` (default `54821`) with the bound address printed
    - Drag the logarithmic thickness slider and confirm the centered double-ring preview matches the drawn stroke width; verify **White** + Uni-ball Air Micro **Black/Blue/Red** presets, **Match Paper** (`11×11` 85th-pct), and **`+` exact picker** (`3×3` median, max 2 custom swatches, floating swatch bubble above finger).
 4. **Unified Undo & Single-Pass Rotated Send:** Undo strokes (staying zoomed in), crop drags, `±90°` rotations, and an accidental **Reset**; confirm the fixed-slot **Undo** button dims when empty and pan stays clamped when Undo changes the crop. Send a cropped, rotated, brushed photo to PC and confirm exact alignment and 100% opaque coverage (zero ink bleed-through).
 5. **Color Persistence & Mode Coexistence:** Capture a second photo (and force-close/reopen the app) -> confirm **Brush** starts disabled again and tapping it restores your last-selected color (including a **Match Paper** tint or **`+`** custom swatch). Confirm **Review & Voice** shows Brush/Undo above the voice strip and **Audio-Only** hides both.
+
+---
+
+## 7. Checks That Need Real Devices
+
+Automated tests do not cover these:
+
+1. **QR scanning:** time a pairing scan on the phone, also with a dim or small screen.
+2. **End to end on v2:** pair, send, auto-paste and unpair.
+3. **Network recovery:** change the PC's IP, put it to sleep and wake it, and switch Wi-Fi. The phone should reconnect without a new QR code.
+4. **Large photos:** share 50 MP and 108 MP photos on a phone with little memory.
+5. **Clipboard privacy:** with **Allow Clipboard History** off, confirm nothing appears in `Win+V` or on a synced device.
+6. **Phone traffic:** capture traffic from a release build while scanning. Only LAN addresses should appear.
+7. **Tray:** use **Open Log Folder** and **Copy Diagnostics**, and start a second copy to see the "already running" notice.
+
+---
+
+## 8. Regression Checklist for 2.1.0
+
+None of these has been checked on real devices yet.
+
+**Delivery**
+
+- [ ] Toggle the size slider from the tray icon 20 times; the host keeps running.
+- [ ] Switch to Disabled during transcription; nothing is copied or pasted.
+- [ ] Switch windows during transcription; the text is copied and the notice says so.
+- [ ] Paste into a window that runs as administrator; it copies with a notice.
+- [ ] Hold the clipboard open for 500 ms; delivery still succeeds.
+- [ ] Move the slider from 50 KB to Original between two photos; after the first response, the next photo is uncapped.
+
+**Unsent items**
+
+- [ ] Fail a photo + voice send, then send a new photo; no old audio is attached.
+- [ ] Turn Wi-Fi off during a send from the editor; photo, edits and voice note remain and Retry works.
+- [ ] Queue five photos and drop Wi-Fi after the second; the rest can be retried.
+- [ ] Toggle dark mode while editing; crop, strokes and undo remain.
+- [ ] Share an image while another is open; Replace and Keep editing both work.
+- [ ] Unpair on the PC during an edit, then use Scan QR in the editor; the item is still there.
+- [ ] Share a 50 MP or larger image on a low-memory phone; no crash.
+- [ ] Share an image, kill the app and reopen it from Recents; nothing is sent again.
+
+**Pairing and setup**
+
+- [ ] Set the phone clock 5 minutes ahead; pairing succeeds.
+- [ ] Unpair on the phone, then pair again without using the PC's Unpair menu.
+- [ ] Use 2.1.0 with 2.0.0 in both directions, including unpair.
+- [ ] Pick another adapter under Network, unplug it and plug it back in.
+- [ ] Turn on Start with Windows and sign in again.
+- [ ] Deny the camera and microphone permissions; Open Settings opens the app's page.

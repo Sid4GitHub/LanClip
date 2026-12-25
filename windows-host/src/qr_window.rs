@@ -15,9 +15,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect,
     GetSystemMetrics, GetWindowLongPtrW, KillTimer, LoadCursorW, RegisterClassW, SetTimer,
     SetWindowLongPtrW, ShowWindow, CREATESTRUCTW, CW_USEDEFAULT, GWLP_USERDATA, IDC_ARROW,
-    SM_CXSCREEN, SM_CYSCREEN, SW_SHOWNOACTIVATE, WM_CLOSE, WM_CREATE, WM_DESTROY,
-    WM_ERASEBKGND, WM_NCDESTROY, WM_PAINT, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_EX_NOACTIVATE,
-    WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU,
+    SM_CXSCREEN, SM_CYSCREEN, SW_SHOWNOACTIVATE, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_ERASEBKGND,
+    WM_NCDESTROY, WM_PAINT, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOPMOST,
+    WS_POPUP, WS_SYSMENU,
 };
 
 const TIMER_ID_TTL: usize = 1;
@@ -75,7 +75,10 @@ unsafe fn paint_footer_double_buffered(
         return;
     }
 
-    let footer = format!("Scan with LanClip Android app  •  {}s remaining", remaining_secs);
+    let footer = format!(
+        "Scan with LanClip Android app  •  {}s remaining",
+        remaining_secs
+    );
     let mut ftr_w: Vec<u16> = footer.encode_utf16().collect();
     let white_brush = CreateSolidBrush(COLORREF(0x00FFFFFF));
 
@@ -94,8 +97,23 @@ unsafe fn paint_footer_double_buffered(
             FillRect(mem_dc, &local_rc, white_brush);
             SetBkMode(mem_dc, TRANSPARENT);
             SetTextColor(mem_dc, COLORREF(0x001B1818));
-            DrawTextW(mem_dc, &mut ftr_w, &mut local_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            let _ = BitBlt(hdc, ftr_rc.left, ftr_rc.top, width, height, mem_dc, 0, 0, SRCCOPY);
+            DrawTextW(
+                mem_dc,
+                &mut ftr_w,
+                &mut local_rc,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+            let _ = BitBlt(
+                hdc,
+                ftr_rc.left,
+                ftr_rc.top,
+                width,
+                height,
+                mem_dc,
+                0,
+                0,
+                SRCCOPY,
+            );
             SelectObject(mem_dc, old_font);
             SelectObject(mem_dc, old_bmp);
             let _ = DeleteObject(mem_bmp);
@@ -110,7 +128,12 @@ unsafe fn paint_footer_double_buffered(
     FillRect(hdc, &fallback_rc, white_brush);
     SetBkMode(hdc, TRANSPARENT);
     SetTextColor(hdc, COLORREF(0x001B1818));
-    DrawTextW(hdc, &mut ftr_w, &mut fallback_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    DrawTextW(
+        hdc,
+        &mut ftr_w,
+        &mut fallback_rc,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+    );
     let _ = DeleteObject(white_brush);
 }
 
@@ -132,7 +155,7 @@ fn build_qr_bgra(qr_json: &str, px_per_module: usize) -> Result<(Vec<u8>, i32, u
                     let row = (start_y + dy) * qr_size;
                     for dx in 0..px_per_module {
                         let idx = (row + start_x + dx) * 4;
-                        bgra[idx] = 0x18;     // B
+                        bgra[idx] = 0x18; // B
                         bgra[idx + 1] = 0x18; // G
                         bgra[idx + 2] = 0x1B; // R
                         bgra[idx + 3] = 0xFF; // A
@@ -334,7 +357,12 @@ unsafe extern "system" fn qr_wnd_proc(
                     SetBkMode(hdc, TRANSPARENT);
                     SetTextColor(hdc, COLORREF(0x001B1818));
                     let mut hdr_w: Vec<u16> = st.header_text.encode_utf16().collect();
-                    DrawTextW(hdc, &mut hdr_w, &mut hdr_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                    DrawTextW(
+                        hdc,
+                        &mut hdr_w,
+                        &mut hdr_rc,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                    );
                 }
 
                 if rects_intersect(&ps.rcPaint, &qr_rc) {

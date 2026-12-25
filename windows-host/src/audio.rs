@@ -96,7 +96,9 @@ pub fn parse_media_envelope(
         }),
         FLAG_AUDIO_WAV => {
             if plaintext.len() > MAX_WAV_BYTES {
-                return Err(AppError::InvalidAudio("Audio payload exceeds 4 MB cap".into()));
+                return Err(AppError::InvalidAudio(
+                    "Audio payload exceeds 4 MB cap".into(),
+                ));
             }
             let wav_bytes = if keep_audio { Some(plaintext) } else { None };
             Ok(ParsedMedia {
@@ -109,16 +111,24 @@ pub fn parse_media_envelope(
                 return Err(AppError::BadRequest("Bundle envelope too short".into()));
             }
             if plaintext[0] != BUNDLE_ENVELOPE_VERSION {
-                return Err(AppError::BadRequest("Unsupported bundle envelope version".into()));
+                return Err(AppError::BadRequest(
+                    "Unsupported bundle envelope version".into(),
+                ));
             }
             let img_format = match plaintext[1] {
                 FLAG_JPEG => ImageFormat::Jpeg,
                 FLAG_WEBP => ImageFormat::WebP,
-                _ => return Err(AppError::BadRequest("Invalid bundle image format flag".into())),
+                _ => {
+                    return Err(AppError::BadRequest(
+                        "Invalid bundle image format flag".into(),
+                    ))
+                }
             };
             let img_len = u32::from_be_bytes(plaintext[2..6].try_into().unwrap()) as usize;
             if img_len == 0 || img_len > MAX_BUNDLE_IMAGE_BYTES {
-                return Err(AppError::BadRequest("Bundle image length out of bounds".into()));
+                return Err(AppError::BadRequest(
+                    "Bundle image length out of bounds".into(),
+                ));
             }
             let wav_len_offset = 6usize
                 .checked_add(img_len)
@@ -127,13 +137,17 @@ pub fn parse_media_envelope(
                 .checked_add(4)
                 .ok_or_else(|| AppError::BadRequest("Bundle length overflow".into()))?;
             if wav_start > plaintext.len() {
-                return Err(AppError::BadRequest("Bundle truncated before audio header".into()));
+                return Err(AppError::BadRequest(
+                    "Bundle truncated before audio header".into(),
+                ));
             }
             let wav_len =
                 u32::from_be_bytes(plaintext[wav_len_offset..wav_start].try_into().unwrap())
                     as usize;
             if wav_len == 0 || wav_len > MAX_WAV_BYTES {
-                return Err(AppError::InvalidAudio("Bundle audio length out of bounds".into()));
+                return Err(AppError::InvalidAudio(
+                    "Bundle audio length out of bounds".into(),
+                ));
             }
             let total = wav_start
                 .checked_add(wav_len)
@@ -195,10 +209,14 @@ impl SanitizedWavAudio {
     /// and rebuilds a fresh canonical 44-byte RIFF/WAVE header in RAM.
     pub fn from_raw_wav(raw: Zeroizing<Vec<u8>>) -> Result<WavValidationOutcome, AppError> {
         if raw.len() < 44 || raw.len() > MAX_WAV_BYTES {
-            return Err(AppError::InvalidAudio("WAV payload size out of bounds".into()));
+            return Err(AppError::InvalidAudio(
+                "WAV payload size out of bounds".into(),
+            ));
         }
         if &raw[0..4] != b"RIFF" || &raw[8..12] != b"WAVE" {
-            return Err(AppError::InvalidAudio("Payload is not a RIFF/WAVE audio file".into()));
+            return Err(AppError::InvalidAudio(
+                "Payload is not a RIFF/WAVE audio file".into(),
+            ));
         }
         let riff_size = u32::from_le_bytes(raw[4..8].try_into().unwrap()) as usize;
         let expected_len = riff_size
@@ -219,7 +237,9 @@ impl SanitizedWavAudio {
                 .checked_add(8)
                 .ok_or_else(|| AppError::InvalidAudio("RIFF subchunk header overflow".into()))?;
             if hdr_end > raw.len() {
-                return Err(AppError::InvalidAudio("Truncated RIFF subchunk header".into()));
+                return Err(AppError::InvalidAudio(
+                    "Truncated RIFF subchunk header".into(),
+                ));
             }
             let chunk_id = &raw[offset..offset + 4];
             let chunk_size =
@@ -228,13 +248,17 @@ impl SanitizedWavAudio {
                 .checked_add(chunk_size)
                 .ok_or_else(|| AppError::InvalidAudio("RIFF subchunk size overflow".into()))?;
             if payload_end > raw.len() {
-                return Err(AppError::InvalidAudio("Truncated RIFF subchunk body".into()));
+                return Err(AppError::InvalidAudio(
+                    "Truncated RIFF subchunk body".into(),
+                ));
             }
             let next_offset = payload_end
                 .checked_add(chunk_size & 1)
                 .ok_or_else(|| AppError::InvalidAudio("RIFF pad byte overflow".into()))?;
             if next_offset > raw.len() {
-                return Err(AppError::InvalidAudio("Missing RIFF word-alignment pad byte".into()));
+                return Err(AppError::InvalidAudio(
+                    "Missing RIFF word-alignment pad byte".into(),
+                ));
             }
 
             if chunk_id == b"fmt " {
@@ -242,7 +266,9 @@ impl SanitizedWavAudio {
                     return Err(AppError::InvalidAudio("Duplicate WAV fmt chunk".into()));
                 }
                 if chunk_size != 16 && chunk_size != 18 {
-                    return Err(AppError::InvalidAudio("Unsupported WAV fmt chunk size".into()));
+                    return Err(AppError::InvalidAudio(
+                        "Unsupported WAV fmt chunk size".into(),
+                    ));
                 }
                 let fmt = &raw[hdr_end..payload_end];
                 let audio_format = u16::from_le_bytes(fmt[0..2].try_into().unwrap());
@@ -254,7 +280,9 @@ impl SanitizedWavAudio {
                 if chunk_size == 18 {
                     let cb_size = u16::from_le_bytes(fmt[16..18].try_into().unwrap());
                     if cb_size != 0 {
-                        return Err(AppError::InvalidAudio("Unexpected PCM extension bytes".into()));
+                        return Err(AppError::InvalidAudio(
+                            "Unexpected PCM extension bytes".into(),
+                        ));
                     }
                 }
                 if audio_format != 1
@@ -274,7 +302,9 @@ impl SanitizedWavAudio {
                     return Err(AppError::InvalidAudio("Duplicate WAV data chunk".into()));
                 }
                 if (chunk_size & 1) != 0 {
-                    return Err(AppError::InvalidAudio("PCM data length must be even".into()));
+                    return Err(AppError::InvalidAudio(
+                        "PCM data length must be even".into(),
+                    ));
                 }
                 pcm_range = Some((hdr_end, payload_end));
             }
@@ -437,13 +467,20 @@ pub fn sanitize_transcript(raw: &str) -> Result<String, AppError> {
 
     let trimmed = cleaned.trim().to_string();
     if trimmed.is_empty() {
-        return Err(AppError::InvalidAudio("Transcription returned empty text".into()));
+        return Err(AppError::InvalidAudio(
+            "Transcription returned empty text".into(),
+        ));
     }
     Ok(trimmed)
 }
 
 #[cfg(test)]
-pub fn build_test_wav(pcm: &[u8], sample_rate: u32, channels: u16, extra_chunk: Option<(&[u8; 4], &[u8])>) -> Vec<u8> {
+pub fn build_test_wav(
+    pcm: &[u8],
+    sample_rate: u32,
+    channels: u16,
+    extra_chunk: Option<(&[u8; 4], &[u8])>,
+) -> Vec<u8> {
     let block_align = channels * 2;
     let byte_rate = sample_rate * (block_align as u32);
     let mut body = Vec::new();
@@ -483,7 +520,11 @@ pub fn build_test_speech_pcm(duration_ms: usize, amplitude: i16) -> Vec<u8> {
     let mut pcm = Vec::with_capacity(samples * 2);
     for i in 0..samples {
         // Simple alternating square-like wave so RMS stays well above threshold.
-        let s = if (i / 16) % 2 == 0 { amplitude } else { -amplitude };
+        let s = if (i / 16) % 2 == 0 {
+            amplitude
+        } else {
+            -amplitude
+        };
         pcm.extend_from_slice(&s.to_le_bytes());
     }
     pcm
@@ -544,7 +585,11 @@ mod tests {
                 assert_eq!(&bytes[36..40], b"data");
                 assert!(!bytes.windows(15).any(|w| w == b"secret-meta-odd"));
                 // Trimmed clip should be ~0.5s speech + ~0.48s padding (~31 KB), far smaller than 4.5s (~144 KB).
-                assert!(bytes.len() < 60_000, "expected trimmed wav, got {} bytes", bytes.len());
+                assert!(
+                    bytes.len() < 60_000,
+                    "expected trimmed wav, got {} bytes",
+                    bytes.len()
+                );
                 assert!(bytes.len() > 20_000);
             }
             WavValidationOutcome::SilenceOnly => panic!("expected speech"),

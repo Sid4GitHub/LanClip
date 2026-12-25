@@ -124,6 +124,56 @@ class CaptureQueueTest {
         assertEquals(0, queue.snapshot().totalPending)
     }
 
+    private fun CaptureQueue<FakeFrame>.add(id: Int): FakeFrame = FakeFrame(id).also {
+        completeReservation(tryReserveCapture(id * SHUTTER_COOLDOWN_MS).generation, it)
+    }
+
+    @Test
+    fun aFailedItemGoesBackInFrontAndWaitsForResume() {
+        val queue = CaptureQueue<FakeFrame>()
+        val first = queue.add(1)
+        queue.add(2)
+        val inFlight = queue.tryReserveCapture(2_000L)
+
+        assertEquals(1, queue.pollNextOrStopWorker()?.id)
+        assertTrue(queue.requeueAndPause(first))
+        assertNull(queue.pollNextOrStopWorker())
+        assertTrue(queue.snapshot().paused)
+        assertEquals(3, queue.snapshot().totalPending)
+
+        // A capture that was already running may join, but starts nothing. New ones are refused.
+        val joined = queue.completeReservation(inFlight.generation, FakeFrame(3))
+        assertTrue(joined.accepted)
+        assertFalse(joined.shouldStartWorker)
+        assertEquals(ReserveOutcome.PAUSED, queue.tryReserveCapture(9_000L).outcome)
+
+        assertTrue(queue.resume())
+        assertEquals(listOf(1, 2, 3), List(3) { queue.pollNextOrStopWorker()?.id })
+        assertFalse(first.wiped)
+    }
+
+    @Test
+    fun aPauseEndsWithItsLastPhoto() {
+        val queue = CaptureQueue<FakeFrame>()
+        queue.pause()
+        assertFalse(queue.snapshot().paused)
+
+        val held = queue.add(1)
+        queue.pollNextOrStopWorker()
+        queue.pause()
+        assertTrue(queue.snapshot().paused)
+        queue.finishCurrentItem()
+        assertFalse(queue.snapshot().paused)
+
+        queue.add(2)
+        queue.pollNextOrStopWorker()
+        queue.drainAndWipe { it.wiped = true }
+        // Discarded in the meantime, so the worker keeps and wipes it.
+        assertFalse(queue.requeueAndPause(held))
+        assertEquals(0, queue.snapshot().totalPending)
+        assertFalse(queue.snapshot().paused)
+    }
+
     @Test
     fun abortReservationReleasesSlotCleanlyOnCaptureCancelOrError() {
         val queue = CaptureQueue<FakeFrame>()

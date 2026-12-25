@@ -11,13 +11,14 @@ import javax.crypto.spec.SecretKeySpec
 object FrameCipher {
     const val HEADER_LEN = 46
     const val GCM_TAG_LEN = 16
-    const val PROTOCOL_VERSION: Byte = 0x01
+    const val PROTOCOL_VERSION: Byte = 0x02
 
     const val FLAG_JPEG: Byte = 0x01
     const val FLAG_WEBP: Byte = 0x02
     const val FLAG_PING: Byte = 0x04
     const val FLAG_AUDIO_WAV: Byte = 0x08
     const val FLAG_BUNDLE_MEDIA: Byte = 0x10
+    const val FLAG_UNPAIR: Byte = 0x20
 
     private val MAGIC = byteArrayOf(0x4C, 0x43, 0x4C, 0x50) // "LCLP"
     private val secureRandom = SecureRandom()

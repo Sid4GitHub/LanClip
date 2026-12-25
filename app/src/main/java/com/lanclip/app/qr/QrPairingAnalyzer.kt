@@ -1,19 +1,16 @@
 package com.lanclip.app.qr
 
-import androidx.annotation.OptIn
-import androidx.camera.core.ExperimentalGetImage
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
-import com.google.mlkit.vision.barcode.BarcodeScannerOptions
-import com.google.mlkit.vision.barcode.BarcodeScanning
-import com.google.mlkit.vision.barcode.common.Barcode
-import com.google.mlkit.vision.common.InputImage
 import com.lanclip.app.crypto.HybridKemHandshake
 import com.lanclip.app.crypto.PairingQrData
+import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
+/** Decodes frames on the analysis thread and reports results through [callbackExecutor]. */
 class QrPairingAnalyzer(
+    private val callbackExecutor: Executor,
     private val onQrDecoded: (PairingQrData) -> Unit,
     private val onQrInvalid: (String) -> Unit,
 ) : ImageAnalysis.Analyzer {
@@ -22,15 +19,6 @@ class QrPairingAnalyzer(
         private const val INVALID_FEEDBACK_COOLDOWN_MS = 1500L
     }
 
-    private val scannerInitialized = AtomicBoolean(false)
-    private val scanner by lazy {
-        scannerInitialized.set(true)
-        BarcodeScanning.getClient(
-            BarcodeScannerOptions.Builder()
-                .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
-                .build(),
-        )
-    }
     private val handled = AtomicBoolean(false)
     private val closed = AtomicBoolean(false)
     private val lastInvalidAtMs = AtomicLong(0L)
@@ -40,57 +28,37 @@ class QrPairingAnalyzer(
     }
 
     fun close() {
-        if (closed.compareAndSet(false, true) && scannerInitialized.get()) {
-            scanner.close()
-        }
+        closed.set(true)
     }
 
-    @OptIn(ExperimentalGetImage::class)
     override fun analyze(imageProxy: ImageProxy) {
-        if (closed.get() || handled.get()) {
-            imageProxy.close()
-            return
-        }
-        val mediaImage = imageProxy.image
-        if (mediaImage == null) {
-            imageProxy.close()
-            return
-        }
+        val raw = imageProxy.use { frame ->
+            if (closed.get() || handled.get()) return
+            try {
+                val luma = frame.planes[0]
+                val buffer = luma.buffer
+                val bytes = ByteArray(buffer.remaining()).also { buffer.get(it) }
+                QrLumaDecoder.decode(bytes, luma.rowStride, frame.width, frame.height)
+            } catch (_: Exception) {
+                null
+            }
+        } ?: return
 
-        val inputImage = InputImage.fromMediaImage(mediaImage, imageProxy.imageInfo.rotationDegrees)
         try {
-            scanner.process(inputImage)
-                .addOnSuccessListener { barcodes ->
-                    if (closed.get() || handled.get()) return@addOnSuccessListener
-                    for (barcode in barcodes) {
-                        val raw = barcode.rawValue
-                            ?: barcode.rawBytes?.toString(Charsets.UTF_8)
-                            ?: continue
-                        try {
-                            val parsed = HybridKemHandshake.parseQrJson(raw)
-                            if (handled.compareAndSet(false, true)) {
-                                onQrDecoded(parsed)
-                            }
-                            break
-                        } catch (e: Exception) {
-                            // Only surface error if it looks like a LanClip QR payload
-                            if (raw.contains("\"x25519\"") && raw.contains("\"kem\"")) {
-                                val now = System.currentTimeMillis()
-                                val prev = lastInvalidAtMs.get()
-                                if (now - prev >= INVALID_FEEDBACK_COOLDOWN_MS &&
-                                    lastInvalidAtMs.compareAndSet(prev, now)
-                                ) {
-                                    onQrInvalid(e.message ?: "Invalid pairing QR")
-                                }
-                            }
-                        }
-                    }
+            val parsed = HybridKemHandshake.parseQrJson(raw)
+            if (handled.compareAndSet(false, true)) {
+                callbackExecutor.execute { if (!closed.get()) onQrDecoded(parsed) }
+            }
+        } catch (e: Exception) {
+            // Only surface error if it looks like a LanClip QR payload
+            if (raw.contains("\"x25519\"") && raw.contains("\"kem\"")) {
+                val now = System.currentTimeMillis()
+                val prev = lastInvalidAtMs.get()
+                if (now - prev >= INVALID_FEEDBACK_COOLDOWN_MS && lastInvalidAtMs.compareAndSet(prev, now)) {
+                    val message = e.message ?: "Invalid pairing QR"
+                    callbackExecutor.execute { if (!closed.get()) onQrInvalid(message) }
                 }
-                .addOnCompleteListener {
-                    imageProxy.close()
-                }
-        } catch (_: Exception) {
-            imageProxy.close()
+            }
         }
     }
 }

@@ -1,9 +1,3 @@
-# com.google.firebase:firebase-components:16.1.0 only ships `-keep class * implements ComponentRegistrar`,
-# which lets R8 full mode strip the no-arg <init>() constructors invoked reflectively by MlKitContext.
--keepclassmembers class * implements com.google.firebase.components.ComponentRegistrar {
-    <init>();
-}
-
 # Strip verbose, debug, info, and warning Logcat calls from release builds (including dependencies).
 # Keep Log.e intact for critical system/hardware errors.
 -assumenosideeffects class android.util.Log {

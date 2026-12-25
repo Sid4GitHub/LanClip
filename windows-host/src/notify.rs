@@ -1,12 +1,12 @@
 use anyhow::{anyhow, Result};
 use windows::core::{HSTRING, PCWSTR};
 use windows::Data::Xml::Dom::XmlDocument;
-use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_WRITE,
     REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
 
 use crate::persistence::app_data_dir;
 
@@ -114,7 +114,11 @@ fn escape_xml(input: &str) -> String {
 
 pub fn show_toast(title: &str, body: &str, is_warning: bool) {
     let prefix = if is_warning { "⚠ " } else { "" };
-    let scenario = if is_warning { " scenario=\"urgent\"" } else { "" };
+    let scenario = if is_warning {
+        " scenario=\"urgent\""
+    } else {
+        ""
+    };
     let xml = format!(
         "<toast{scenario}><visual><binding template=\"ToastGeneric\"><text>{}{}</text><text>{}</text></binding></visual></toast>",
         prefix,
@@ -125,7 +129,8 @@ pub fn show_toast(title: &str, body: &str, is_warning: bool) {
     let res = (|| -> windows::core::Result<()> {
         let doc = XmlDocument::new()?;
         doc.LoadXml(&HSTRING::from(xml))?;
-        let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(APP_AUMID))?;
+        let notifier =
+            ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(APP_AUMID))?;
         let toast = ToastNotification::CreateToastNotification(&doc)?;
         notifier.Show(&toast)?;
         Ok(())

@@ -51,6 +51,25 @@ sealed class AudioRecordOutcome {
     data object Cancelled : AudioRecordOutcome()
 }
 
+/** Ends one recording. Made before the recording starts, so an early stop is never lost. */
+class StopToken {
+    @Volatile
+    var isStopped = false
+        private set
+
+    fun stop() {
+        isStopped = true
+    }
+}
+
+interface VoiceRecorder {
+    val amplitude: StateFlow<Float>
+    val elapsedMs: StateFlow<Long>
+
+    /** Returns [AudioRecordOutcome.Cancelled] if [stop] was used before the microphone opened. */
+    suspend fun recordUntilStopped(context: Context, stop: StopToken): AudioRecordOutcome
+}
+
 /**
  * Fixed-chunk PCM accumulator that avoids dynamic array doubling copies (such as
  * `ByteArrayOutputStream`) so every single captured audio byte can be explicitly zeroed.
@@ -190,22 +209,19 @@ object MediaBundleEncoder {
  * Writes zero files to disk, explicitly wipes all PCM scratch chunks in `finally`,
  * and stops gracefully on cancellation, permission loss, read errors, or OS mic preemption.
  */
-class AudioPayloadRecorder {
+class AudioPayloadRecorder : VoiceRecorder {
     private val _amplitude = MutableStateFlow(0f)
-    val amplitude: StateFlow<Float> = _amplitude.asStateFlow()
+    override val amplitude: StateFlow<Float> = _amplitude.asStateFlow()
 
     private val _elapsedMs = MutableStateFlow(0L)
-    val elapsedMs: StateFlow<Long> = _elapsedMs.asStateFlow()
-
-    @Volatile
-    private var stopRequested = false
-
-    fun requestStop() {
-        stopRequested = true
-    }
+    override val elapsedMs: StateFlow<Long> = _elapsedMs.asStateFlow()
 
     @SuppressLint("MissingPermission")
-    suspend fun recordUntilStopped(context: Context): AudioRecordOutcome = withContext(Dispatchers.IO) {
+    override suspend fun recordUntilStopped(
+        context: Context,
+        stop: StopToken,
+    ): AudioRecordOutcome = withContext(Dispatchers.IO) {
+        if (stop.isStopped) return@withContext AudioRecordOutcome.Cancelled
         if (
             ContextCompat.checkSelfPermission(context, android.Manifest.permission.RECORD_AUDIO) !=
             PackageManager.PERMISSION_GRANTED
@@ -222,7 +238,6 @@ class AudioPayloadRecorder {
             return@withContext AudioRecordOutcome.Failed("Audio recorder unavailable on this device")
         }
 
-        stopRequested = false
         _amplitude.value = 0f
         _elapsedMs.value = 0L
 
@@ -260,7 +275,7 @@ class AudioPayloadRecorder {
                         val mine = configs.firstOrNull { it.clientAudioSessionId == recorder.audioSessionId }
                         if (mine != null && mine.isClientSilenced) {
                             silencedBySystem.set(true)
-                            stopRequested = true
+                            stop.stop()
                         }
                     }
                 }
@@ -268,6 +283,7 @@ class AudioPayloadRecorder {
                 recorder.registerAudioRecordingCallback(callbackExecutor, cb)
             }
 
+            if (stop.isStopped) return@withContext AudioRecordOutcome.Cancelled
             recorder.startRecording()
             if (recorder.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
                 return@withContext AudioRecordOutcome.Failed("Microphone is in use by another app")
@@ -276,7 +292,7 @@ class AudioPayloadRecorder {
             val startElapsed = SystemClock.elapsedRealtime()
             var lastEmitElapsed = 0L
 
-            while (isActive && !stopRequested && pcmBuffer.totalBytes < AUDIO_MAX_PCM_BYTES) {
+            while (isActive && !stop.isStopped && pcmBuffer.totalBytes < AUDIO_MAX_PCM_BYTES) {
                 val read = recorder.read(readScratch, 0, readScratch.size)
                 if (read > 0) {
                     val evenCount = read and 1.inv()
