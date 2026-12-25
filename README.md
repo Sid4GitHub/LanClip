@@ -54,8 +54,7 @@ LanClip/
 └── docs/
     ├── ARCHITECTURE.md      # HLD, component diagrams, LCLP v2 wire format, security & limits
     ├── VERIFICATION.md      # Firewall setup, build commands, E2E/audio/brush & security checks
-    ├── SYSTEM_IMPROVEMENTS.md      # Stability, security, performance, quality & operations, with status
-    └── FUNCTIONAL_IMPROVEMENTS.md  # Backlog: user-visible bugs, limitations & feature ideas
+    └── ROADMAP.md           # What is still open, in which order, and open questions
 ```
 
 ---
@@ -149,8 +148,7 @@ It includes `install.ps1`, which installs the host for the current user, adds th
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — System/component HLD, `LCLP v2` wire format, security/audio boundary, storage & limits.
 - [docs/VERIFICATION.md](docs/VERIFICATION.md) — Private Firewall setup, build/test commands, E2E/audio/brush checks, and adversarial verification.
-- [docs/SYSTEM_IMPROVEMENTS.md](docs/SYSTEM_IMPROVEMENTS.md) — Stability, security, performance, quality and operations items, with status.
-- [docs/FUNCTIONAL_IMPROVEMENTS.md](docs/FUNCTIONAL_IMPROVEMENTS.md) — Backlog of user-visible bugs, limitations, and feature ideas.
+- [docs/ROADMAP.md](docs/ROADMAP.md) — Open points in recommended order, with the threat model, known limits and open questions.
 
 ---
 
