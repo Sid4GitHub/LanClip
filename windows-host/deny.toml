@@ -1,4 +1,4 @@
-# Checked in CI with `cargo deny check`.
+# Run `cargo deny check` in windows-host/ after changing dependencies.
 [graph]
 targets = ["x86_64-pc-windows-msvc"]
 

@@ -75,7 +75,7 @@ cargo +nightly fuzz run frame_header                             # also: media_e
 .\gradlew.bat --write-verification-metadata sha256 :app:testDebugUnitTest :app:lintDebug :app:assembleRelease :app:assembleDebugAndroidTest
 ```
 
-This records only this PC's build of `aapt2`. After an Android Gradle Plugin update, add the Linux one by hand for CI.
+This records only this PC's build of `aapt2`. To build on Linux after an Android Gradle Plugin update, add the Linux one by hand.
 
 ---
 
