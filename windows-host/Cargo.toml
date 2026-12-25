@@ -43,7 +43,7 @@ qrcode = { version = "0.14", default-features = false }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "multipart", "json"] }
 
 # Windows system tray & Win32/WinRT integration
-tray-icon = "0.21"
+tray-icon = "0.28"
 windows = { version = "0.58", features = [
     "Foundation",
     "Data_Xml_Dom",
