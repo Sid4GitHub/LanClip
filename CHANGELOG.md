@@ -29,6 +29,7 @@ No new pairing is needed. 2.0.0 and 2.1.0 work together, but the new features ne
 - A wrong phone clock no longer blocks pairing.
 - Tray: added **Start with Windows** and **Network**.
 - Phone: added **Open Settings** when a permission is denied.
+- Updated the encryption, tray, QR and user interface libraries. The protocol is unchanged.
 
 ### Fixed
 

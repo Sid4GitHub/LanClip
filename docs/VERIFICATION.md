@@ -221,3 +221,10 @@ None of these has been checked on real devices yet.
 - [ ] Pick another adapter under Network, unplug it and plug it back in.
 - [ ] Turn on Start with Windows and sign in again.
 - [ ] Deny the camera and microphone permissions; Open Settings opens the app's page.
+
+**After the library updates**
+
+- [ ] Right-click the tray icon; the menu opens, check marks change and the Network submenu works.
+- [ ] Restart Explorer; the tray icon comes back.
+- [ ] Scan a pairing QR code with the camera.
+- [ ] Open the phone's settings sheet, crop screen and brush slider; they look and work as before.

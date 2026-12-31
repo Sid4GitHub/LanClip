@@ -2,7 +2,7 @@
 //! Mirrored in Kotlin by `SessionKeys.kt`; both sides share the vectors in the tests below.
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
-use aes_gcm::{Aes256Gcm, Nonce};
+use aes_gcm::Aes256Gcm;
 use anyhow::{anyhow, Result};
 use hkdf::Hkdf;
 use sha2::Sha256;
@@ -216,7 +216,7 @@ pub fn seal_response(
     let sealed = Aes256Gcm::new_from_slice(&**k_s2c)
         .map_err(|_| anyhow!("Invalid response key"))?
         .encrypt(
-            Nonce::from_slice(&nonce),
+            &nonce.into(),
             Payload {
                 msg: body,
                 aad: &aad,
@@ -250,7 +250,7 @@ pub fn open_response_for_test(
     let body = Aes256Gcm::new_from_slice(&**k_s2c)
         .ok()?
         .decrypt(
-            Nonce::from_slice(&frame[32..44]),
+            &<[u8; NONCE_LEN]>::try_from(&frame[32..44]).ok()?.into(),
             Payload {
                 msg: &frame[RESPONSE_HEADER_LEN..],
                 aad: &aad,

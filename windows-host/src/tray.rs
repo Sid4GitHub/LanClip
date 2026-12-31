@@ -344,7 +344,7 @@ pub fn run_tray_loop(
     let (menu_tx, mut menu_rx) = mpsc::unbounded_channel::<MenuEvent>();
     let (tray_tx, mut tray_rx) = mpsc::unbounded_channel::<TrayIconEvent>();
     let wake_raw = wake_hwnd.0 as isize;
-    MenuEvent::set_event_handler(Some(move |event| {
+    MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
         let _ = menu_tx.send(event);
         unsafe {
             let _ = PostMessageW(
@@ -354,7 +354,7 @@ pub fn run_tray_loop(
                 LPARAM(0),
             );
         }
-    }));
+    })));
     TrayIconEvent::set_event_handler(Some(move |event| {
         let _ = tray_tx.send(event);
         unsafe {

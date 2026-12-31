@@ -65,7 +65,7 @@ LanClip/
 
 - **Windows PC**: Windows 10/11 (`x86_64`), Rust toolchain (`cargo`), and an active Private Wi-Fi profile.
 - **Android Phone**: Android 8.0+ (`minSdk = 26`, `targetSdk = 35`), connected to the same private Wi-Fi network.
-- **Android Build Environment**: JDK 11+ / Android Studio SDK (`compileSdk = 37`).
+- **Android Build Environment**: JDK 11+ / Android Studio SDK (`compileSdk` 37.1).
 - **Optional (Audio Transcription only)**: Set `GROQ_API_KEY_LANCLIP` as a Windows user environment variable (`HKCU\Environment`) and enable audio in the tray menu.
 
 ### 1. Build & Run Windows Host
