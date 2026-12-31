@@ -40,8 +40,10 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
@@ -86,16 +88,17 @@ class LanClipFlowTest {
     }
 
     private class FakeWifi : WifiSource {
-        private val network = testNetwork()
-        override val wifiNetwork = MutableStateFlow<Network?>(network)
+        override val wifiNetwork = MutableStateFlow<Network?>(testNetwork())
         override fun start() = Unit
         override fun stop() = Unit
-        override fun currentWifiNetwork(): Network = network
-        override fun syncCurrentNetwork(): Network = network
+        override fun currentWifiNetwork(): Network? = wifiNetwork.value
+        override fun syncCurrentNetwork(): Network? = wifiNetwork.value
     }
 
     private class FakeHost : HostLink {
         var pingAnswer: (PairedSession) -> PingResult = { PingResult.Connected("copy_only", null, hostAudioEnabled = true) }
+        var pings = 0
+        var handshakeDelayMs = 0L
         val sendAnswers = ArrayDeque<ImageSendResult>()
         var sendDelayMs = 0L
         val sent = mutableListOf<Pair<Long, ByteArray>>()
@@ -108,10 +111,15 @@ class LanClipFlowTest {
             wifiNetwork: Network,
             qrData: PairingQrData,
             clientName: String,
-        ): Result<HandshakeOutcome> = handshakeAnswer
+        ): Result<HandshakeOutcome> {
+            delay(handshakeDelayMs)
+            return handshakeAnswer
+        }
 
-        override suspend fun ping(wifiNetwork: Network, session: PairedSession, seqNum: Long): PingResult =
-            pingAnswer(session)
+        override suspend fun ping(wifiNetwork: Network, session: PairedSession, seqNum: Long): PingResult {
+            pings++
+            return pingAnswer(session)
+        }
 
         override suspend fun sendMedia(
             wifiNetwork: Network,
@@ -171,9 +179,11 @@ class LanClipFlowTest {
     }
 
     private val host = FakeHost()
+    private val wifi = FakeWifi()
     private val photos = FakePhotos()
     private val camera = FakeCamera()
     private var foundAt: Endpoint? = null
+    private var searches = 0
     private val success = ImageSendResult.Success("copied", null, "transcribed")
 
     @Before
@@ -185,7 +195,9 @@ class LanClipFlowTest {
     private fun flowTest(body: suspend TestScope.(LanClipViewModel) -> Unit) = runTest {
         val viewModel = LanClipViewModel(
             Application(),
-            LanClipDependencies(FakeRepository(), FakeWifi(), host, { _, _ -> foundAt }, FakeRecorder(), photos) { now },
+            LanClipDependencies(
+                FakeRepository(), wifi, host, { _, _ -> searches++; foundAt }, FakeRecorder(), photos,
+            ) { now },
         )
         try {
             advanceUntilIdle()
@@ -565,5 +577,141 @@ class LanClipFlowTest {
         advanceUntilIdle()
         assertTrue(viewModel.uiState.value.status is ConnectionStatus.Connected)
         assertEquals("192.168.1.77", storage.stored!!.ip)
+    }
+
+    /** Locks, lets [whileLocked] change the world, and unlocks. Only pings after the unlock count. */
+    private fun TestScope.unlock(viewModel: LanClipViewModel, whileLocked: () -> Unit = {}) {
+        viewModel.onDeviceLocked()
+        whileLocked()
+        advanceUntilIdle()
+        host.pings = 0
+        searches = 0
+        viewModel.onAppOpenedOrUnlocked(forceReconnect = true)
+    }
+
+    @Test
+    fun anUnlockBeforeWifiIsUsableConnectsWithoutATap() = flowTest { viewModel ->
+        val seen = mutableListOf<ConnectionStatus>()
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+            viewModel.uiState.collect { seen += it.status }
+        }
+        unlock(viewModel) {
+            host.pingAnswer = {
+                if (host.pings < 5) PingResult.Unreachable else PingResult.Connected("copy_only", null)
+            }
+        }
+        advanceUntilIdle()
+        assertTrue(viewModel.uiState.value.status is ConnectionStatus.Connected)
+        assertEquals(5, host.pings)
+        assertTrue(seen.toString(), seen.all { it is ConnectionStatus.Connected || it is ConnectionStatus.Checking })
+    }
+
+    @Test
+    fun retriesEndWhenThePcStaysAway() = flowTest { viewModel ->
+        unlock(viewModel) { host.pingAnswer = { PingResult.Unreachable } }
+        advanceTimeBy(3_000L)
+        assertEquals(ConnectionStatus.Checking, viewModel.uiState.value.status)
+        advanceUntilIdle()
+        assertEquals(ConnectionStatus.Unreachable("PC", "Timeout"), viewModel.uiState.value.status)
+        assertEquals(5, host.pings)
+        assertEquals(2, searches)
+        assertFalse(viewModel.uiState.value.isRefreshing)
+        assertNotNull(storage.stored)
+    }
+
+    @Test
+    fun wifiThatArrivesAfterAnUnlockConnects() = flowTest { viewModel ->
+        for (arrivesAfterMs in listOf(1_000L, 10_000L)) {
+            unlock(viewModel) { wifi.wifiNetwork.value = null }
+            advanceTimeBy(arrivesAfterMs)
+            val expected = if (arrivesAfterMs < 3_000L) {
+                ConnectionStatus.Checking
+            } else {
+                ConnectionStatus.Unreachable("PC", "No active Wi-Fi")
+            }
+            assertEquals(expected, viewModel.uiState.value.status)
+            wifi.wifiNetwork.value = testNetwork()
+            advanceUntilIdle()
+            assertTrue(viewModel.uiState.value.status is ConnectionStatus.Connected)
+        }
+    }
+
+    @Test
+    fun wifiThatDropsDuringRetriesCountsAsAFailedAttempt() = flowTest { viewModel ->
+        unlock(viewModel) { host.pingAnswer = { PingResult.Unreachable } }
+        advanceTimeBy(500L)
+        wifi.wifiNetwork.value = null
+        advanceUntilIdle()
+        assertEquals(ConnectionStatus.Unreachable("PC", "No active Wi-Fi"), viewModel.uiState.value.status)
+        assertFalse(viewModel.uiState.value.isRefreshing)
+    }
+
+    @Test
+    fun lockingOrLeavingStopsTheRetriesUntilTheNextUnlock() = flowTest { viewModel ->
+        for (leave in listOf(viewModel::onDeviceLocked, viewModel::onStop)) {
+            unlock(viewModel) { host.pingAnswer = { PingResult.Unreachable } }
+            advanceTimeBy(1_500L)
+            assertEquals(3, host.pings)
+            leave()
+            advanceUntilIdle()
+            assertEquals(3, host.pings)
+            assertTrue(viewModel.uiState.value.status is ConnectionStatus.Unreachable)
+
+            unlock(viewModel) { host.pingAnswer = { PingResult.Connected("copy_only", null) } }
+            advanceUntilIdle()
+            assertTrue(viewModel.uiState.value.status is ConnectionStatus.Connected)
+        }
+    }
+
+    @Test
+    fun aScanDuringRetriesIsNotOverwritten() = flowTest { viewModel ->
+        unlock(viewModel) { host.pingAnswer = { PingResult.Unreachable } }
+        advanceTimeBy(1_500L)
+        val pingsBefore = host.pings
+        val hello = HostHello("2.1.0", "copy_only", null, audioEnabled = false, audioWriteEnabled = false)
+        host.handshakeDelayMs = 20_000L
+        host.handshakeAnswer = Result.success(HandshakeOutcome(testSession(), hello))
+        viewModel.onQrDecoded(qrCode())
+        advanceTimeBy(15_000L)
+        assertEquals(ConnectionStatus.Pairing("NEW-PC"), viewModel.uiState.value.status)
+        assertEquals(pingsBefore, host.pings)
+
+        host.pingAnswer = { PingResult.Connected("copy_only", null) }
+        advanceUntilIdle()
+        assertTrue(viewModel.uiState.value.status is ConnectionStatus.Connected)
+        assertFalse(viewModel.uiState.value.isRefreshing)
+    }
+
+    @Test
+    fun aMovedPcIsFoundByTheSecondSearch() = flowTest { viewModel ->
+        val moved = Endpoint("192.168.1.77", 54821)
+        unlock(viewModel) {
+            host.pingAnswer = { session ->
+                if (session.ip == moved.ip) {
+                    PingResult.Connected("copy_only", null, endpoint = moved)
+                } else {
+                    PingResult.Unreachable
+                }
+            }
+        }
+        advanceTimeBy(1_500L)
+        assertEquals(1, searches)
+        foundAt = moved
+        advanceUntilIdle()
+        assertTrue(viewModel.uiState.value.status is ConnectionStatus.Connected)
+        assertEquals(moved.ip, storage.stored!!.ip)
+    }
+
+    @Test
+    fun anAnswerFromThePcIsNotRetried() = flowTest { viewModel ->
+        unlock(viewModel) { host.pingAnswer = { PingResult.Unverified } }
+        advanceUntilIdle()
+        assertEquals(ConnectionStatus.SessionExpired("PC"), viewModel.uiState.value.status)
+        assertEquals(1, host.pings)
+
+        unlock(viewModel) { host.pingAnswer = { PingResult.Connected("disabled", null) } }
+        advanceUntilIdle()
+        assertEquals(ConnectionStatus.Unreachable("PC", "DISABLED"), viewModel.uiState.value.status)
+        assertEquals(1, host.pings)
     }
 }

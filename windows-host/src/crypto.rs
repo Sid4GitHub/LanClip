@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
-use aes_gcm::{Aes256Gcm, Nonce};
+use aes_gcm::Aes256Gcm;
 use anyhow::{anyhow, Context, Result};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -237,7 +237,7 @@ pub fn complete_server_handshake(
     let hello = Aes256Gcm::new_from_slice(&*keys.proof_c2s)
         .map_err(|_| AppError::Internal("Invalid AES-GCM key".into()))?
         .decrypt(
-            Nonce::from_slice(&client_nonce),
+            &client_nonce.into(),
             Payload {
                 msg: &client_proof,
                 aad: &transcript_hash,
@@ -267,7 +267,7 @@ pub fn complete_server_handshake(
     let server_proof = Aes256Gcm::new_from_slice(&*keys.proof_s2c)
         .map_err(|_| AppError::Internal("Invalid AES-GCM key".into()))?
         .encrypt(
-            Nonce::from_slice(&server_nonce),
+            &server_nonce.into(),
             Payload {
                 msg: &host_json,
                 aad: &transcript_hash,
@@ -363,7 +363,7 @@ pub fn decrypt_lclp_payload(
     let ct = &body[LCLP_HEADER_LEN..LCLP_HEADER_LEN + header.ciphertext_len as usize];
 
     let plaintext = cipher
-        .decrypt(Nonce::from_slice(&header.nonce), Payload { msg: ct, aad })
+        .decrypt(&header.nonce.into(), Payload { msg: ct, aad })
         .map_err(|_| AppError::BadRequest("AEAD tag verification failed".into()))?;
 
     Ok(Zeroizing::new(plaintext))
@@ -395,7 +395,7 @@ pub fn build_lclp_frame_for_test(
     let cipher = Aes256Gcm::new_from_slice(k_c2s).unwrap();
     let ct = cipher
         .encrypt(
-            Nonce::from_slice(&nonce),
+            &nonce.into(),
             Payload {
                 msg: plaintext,
                 aad: &frame[0..LCLP_HEADER_LEN],
@@ -448,7 +448,7 @@ pub fn build_handshake_request_for_test(pairing: &EphemeralPairing) -> PhoneHand
     let proof = Aes256Gcm::new_from_slice(&*keys.proof_c2s)
         .unwrap()
         .encrypt(
-            Nonce::from_slice(&nonce),
+            &nonce.into(),
             Payload {
                 msg: br#"{"client_name":"Pixel 9","app_version":"1.0"}"#,
                 aad: &transcript_hash,
@@ -507,7 +507,9 @@ mod tests {
         let opened = Aes256Gcm::new_from_slice(&*phone.keys.proof_s2c)
             .unwrap()
             .decrypt(
-                Nonce::from_slice(&URL_SAFE_NO_PAD.decode(&resp.server_nonce).unwrap()),
+                &decode_exact::<NONCE_LEN>(&resp.server_nonce, "server_nonce")
+                    .unwrap()
+                    .into(),
                 Payload {
                     msg: &URL_SAFE_NO_PAD.decode(&resp.server_proof).unwrap(),
                     aad: &phone.transcript_hash,

@@ -365,7 +365,8 @@ private fun StandbyHomeContent(
 ) {
     val status = uiState.status
     val isConnected = status is ConnectionStatus.Connected
-    val canRetry = status is ConnectionStatus.Unreachable || status is ConnectionStatus.SessionExpired ||
+    // Scanning again would not help here: a PC that is still paired refuses a new pairing.
+    val keepsPairing = status is ConnectionStatus.Checking || status is ConnectionStatus.Unreachable ||
         status is ConnectionStatus.HostProblem
     val showUnpair = status !is ConnectionStatus.Unpaired && status !is ConnectionStatus.Checking
     var showSettingsSheet by remember { mutableStateOf(false) }
@@ -557,7 +558,8 @@ private fun StandbyHomeContent(
                     is ConnectionStatus.Unreachable -> if (status.reason == "DISABLED") {
                         "Select Copy Only or Copy & Auto-Paste from the Windows tray menu, then retry."
                     } else {
-                        "Could not reach ${status.host} (${status.reason}). Check private Wi-Fi or re-scan QR."
+                        "Could not reach ${status.host} (${status.reason}). Your pairing is saved. " +
+                            "Check that both devices are on the same Wi-Fi, then tap Reconnect."
                     }
                     is ConnectionStatus.HostProblem -> "${status.kind.message}."
                     is ConnectionStatus.Pairing -> {
@@ -750,21 +752,51 @@ private fun StandbyHomeContent(
                         }
                     }
 
-                    FilledTonalButton(
-                        onClick = onOpenQrScan,
+                    ScanQrIconButton(onClick = onOpenQrScan)
+                }
+            } else if (keepsPairing) {
+                val isBusy = status is ConnectionStatus.Checking || uiState.isRefreshing
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Button(
+                        onClick = onRefreshStatus,
+                        enabled = !isBusy,
                         shape = RoundedCornerShape(28.dp),
-                        colors = ButtonDefaults.filledTonalButtonColors(
-                            containerColor = Color(0xFF1E293B),
-                            contentColor = Color.White,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = Color(0xFF14B8A6),
+                            contentColor = Color(0xFF042F2E),
+                            disabledContainerColor = Color(0xFF0D9488),
+                            disabledContentColor = Color(0xFF042F2E),
                         ),
-                        modifier = Modifier.height(58.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(58.dp),
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.QrCodeScanner,
-                            contentDescription = "Scan pairing QR",
-                            modifier = Modifier.size(22.dp),
+                        if (isBusy) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(20.dp),
+                                strokeWidth = 2.5.dp,
+                                color = Color(0xFF042F2E),
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = null,
+                                modifier = Modifier.size(22.dp),
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Text(
+                            text = if (isBusy) "Reconnecting..." else "Reconnect",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
                         )
                     }
+
+                    ScanQrIconButton(onClick = onOpenQrScan)
                 }
             } else {
                 Row(
@@ -801,7 +833,7 @@ private fun StandbyHomeContent(
                         )
                     }
 
-                    if (canRetry) {
+                    if (status is ConnectionStatus.SessionExpired) {
                         FilledTonalButton(
                             onClick = onRefreshStatus,
                             enabled = !uiState.isRefreshing,
@@ -839,6 +871,25 @@ private fun StandbyHomeContent(
             onToggleCropGallery = onToggleCropGallery,
             onToggleHideFromScreenshots = onToggleHideFromScreenshots,
             onDismiss = { showSettingsSheet = false },
+        )
+    }
+}
+
+@Composable
+private fun ScanQrIconButton(onClick: () -> Unit) {
+    FilledTonalButton(
+        onClick = onClick,
+        shape = RoundedCornerShape(28.dp),
+        colors = ButtonDefaults.filledTonalButtonColors(
+            containerColor = Color(0xFF1E293B),
+            contentColor = Color.White,
+        ),
+        modifier = Modifier.height(58.dp),
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.QrCodeScanner,
+            contentDescription = "Scan pairing QR",
+            modifier = Modifier.size(22.dp),
         )
     }
 }

@@ -16,7 +16,7 @@ val keystoreProperties = Properties().apply {
 android {
     namespace = "com.lanclip.app"
     compileSdk {
-        version = release(37)
+        version = release(37) { minorApiLevel = 1 }
     }
 
     defaultConfig {

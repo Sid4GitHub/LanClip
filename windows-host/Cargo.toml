@@ -26,10 +26,10 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 # Post-quantum + classical hybrid cryptography & memory sanitization
 ml-kem = { version = "0.2.1", features = ["zeroize"] }
 x25519-dalek = { version = "2.0", features = ["static_secrets", "zeroize"] }
-hkdf = "0.12"
-hmac = "0.12"
-sha2 = "0.10"
-aes-gcm = "0.10"
+hkdf = "0.13"
+hmac = "0.13"
+sha2 = "0.11"
+aes-gcm = "0.11"
 rand = "0.8"
 base64 = "0.22"
 subtle = "2.6"
@@ -43,7 +43,7 @@ qrcode = { version = "0.14", default-features = false }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "multipart", "json"] }
 
 # Windows system tray & Win32/WinRT integration
-tray-icon = "0.21"
+tray-icon = "0.28"
 windows = { version = "0.58", features = [
     "Foundation",
     "Data_Xml_Dom",

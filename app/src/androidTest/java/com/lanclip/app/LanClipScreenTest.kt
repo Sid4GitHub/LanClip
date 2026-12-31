@@ -59,4 +59,19 @@ class LanClipScreenTest {
         compose.onNodeWithContentDescription("Refresh connection").performClick()
         assertEquals(1, refreshes)
     }
+
+    @Test
+    fun anUnreachablePcOffersReconnectInsteadOfANewPairing() {
+        show(LanClipUiState(status = ConnectionStatus.Unreachable("PC", "Timeout")))
+        compose.onNodeWithText("Scan Pairing QR").assertDoesNotExist()
+        compose.onNodeWithText("Reconnect").performClick()
+        assertEquals(1, refreshes)
+    }
+
+    @Test
+    fun anUnpairedPhoneOffersTheScanner() {
+        show(LanClipUiState(status = ConnectionStatus.Unpaired))
+        compose.onNodeWithText("Scan Pairing QR").assertIsDisplayed()
+        compose.onNodeWithText("Reconnect").assertDoesNotExist()
+    }
 }

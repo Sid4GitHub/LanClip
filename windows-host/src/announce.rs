@@ -9,7 +9,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use sha2::Sha256;
@@ -31,7 +31,7 @@ const REGISTER_TIMEOUT: Duration = Duration::from_secs(5);
 /// Proves that the holder of `key` was reachable at `ip` and `port`.
 /// Mirrored in Kotlin by `HostAnnouncement`.
 pub fn tag(key: &SessionKey, nonce: &[u8], ip: Ipv4Addr, port: u16) -> [u8; TAG_LEN] {
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&**key).expect("HMAC takes any key size");
+    let mut mac = Hmac::<Sha256>::new_from_slice(&**key).expect("HMAC takes any key size");
     mac.update(TAG_CONTEXT);
     mac.update(nonce);
     mac.update(&ip.octets());
