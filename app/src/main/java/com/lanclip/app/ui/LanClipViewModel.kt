@@ -50,6 +50,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -212,7 +213,7 @@ internal object LanClipStateTransitions {
         null, is ImageSendResult.Success -> "Scan PC QR code to pair first"
         ImageSendResult.Unverified -> "Could not verify PC — scan its QR code if you unpaired it"
         ImageSendResult.Unconfirmed -> "Sent, but the PC did not confirm — check your PC"
-        ImageSendResult.Unreachable -> "PC unreachable — check Wi-Fi or re-scan"
+        ImageSendResult.Unreachable -> "PC unreachable — check Wi-Fi and reconnect"
         is ImageSendResult.HostError -> result.kind.message
         is ImageSendResult.Rejected -> when {
             // Says where the image is, which matters more than the short text.
@@ -462,6 +463,7 @@ class LanClipViewModel(
         private const val FEEDBACK_DURATION_MS = 2800L
         private const val WIFI_COLD_START_WAIT_MS = 3_000L
         private const val TRANSIENT_RETRY_DELAY_MS = 300L
+        private val RECOVERY_DELAYS_MS = listOf(1_000L, 2_000L, 3_000L)
         private const val PAIRING_CONFIRM_ATTEMPTS = 3
         /** For messages that ask the user to do something. */
         private const val LONG_FEEDBACK_DURATION_MS = 8000L
@@ -515,6 +517,8 @@ class LanClipViewModel(
     private var refreshGeneration: Long = 0L
     private var openCameraGeneration: Long = 0L
     private var activeRefreshNetworkHandle: Long? = null
+    /** Failed checks repeat for a while only when the app is open and unlocked. */
+    private var mayAutoReconnect = false
     private var nextCropId: Long = 1L
     private var lastCropTriggerElapsedMs: Long = 0L
     private var hasCropTrigger: Boolean = false
@@ -569,7 +573,7 @@ class LanClipViewModel(
                 refreshConnectionStatus(
                     force = !isInitial,
                     markCheckingIfPaired = isInitial || network != null,
-                    retryOnTransientFailure = isInitial,
+                    retryOnTransientFailure = isInitial || network != null,
                 )
             }
         }
@@ -624,6 +628,7 @@ class LanClipViewModel(
     }
 
     fun onAppOpenedOrUnlocked(forceReconnect: Boolean) {
+        mayAutoReconnect = true
         client.resetConnectionPool()
         wifiMonitor.syncCurrentNetwork()
         refreshConnectionStatus(
@@ -634,6 +639,7 @@ class LanClipViewModel(
     }
 
     fun onDeviceLocked() {
+        mayAutoReconnect = false
         stopAudioRecording()
         openCameraJob?.cancel()
         openCameraJob = null
@@ -655,6 +661,7 @@ class LanClipViewModel(
     }
 
     fun onStop() {
+        mayAutoReconnect = false
         stopAudioRecording()
         openCameraJob?.cancel()
         openCameraJob = null
@@ -791,8 +798,16 @@ class LanClipViewModel(
                     }
                 }
 
-                val wifi = wifiMonitor.syncCurrentNetwork()
+                val retries = retryOnTransientFailure || isRecovering()
+                var wifi = wifiMonitor.syncCurrentNetwork()
                 activeRefreshNetworkHandle = wifi?.networkHandle
+                if (wifi == null && isRecovering()) {
+                    // Wi-Fi often needs a moment after an unlock.
+                    wifi = withTimeoutOrNull(WIFI_COLD_START_WAIT_MS.milliseconds) {
+                        wifiMonitor.wifiNetwork.filterNotNull().first()
+                    }
+                    activeRefreshNetworkHandle = wifi?.networkHandle
+                }
                 if (wifi == null) {
                     updateStatusAndCloseCaptureIfDisconnected(
                         newStatus = ConnectionStatus.Unreachable(savedHost, "No active Wi-Fi"),
@@ -806,31 +821,27 @@ class LanClipViewModel(
                 }
                 var outcome = pingHostWithSession(
                     wifi = wifi,
-                    commitUnreachable = !retryOnTransientFailure,
+                    commitUnreachable = !retries,
                 )
-                if (retryOnTransientFailure && outcome is ConnectionStatus.Unreachable && outcome.reason == "Timeout") {
+                if (retries && outcome is ConnectionStatus.Unreachable && outcome.reason == "Timeout") {
                     delay(TRANSIENT_RETRY_DELAY_MS.milliseconds)
-                    client.resetConnectionPool()
-                    val retryWifi = wifiMonitor.syncCurrentNetwork()
-                    activeRefreshNetworkHandle = retryWifi?.networkHandle
-                    outcome = if (retryWifi == null) {
-                        val noWifi = ConnectionStatus.Unreachable(savedHost, "No active Wi-Fi")
-                        _uiState.update { it.copy(status = noWifi) }
-                        noWifi
-                    } else {
-                        pingHostWithSession(wifi = retryWifi, commitUnreachable = true)
-                    }
+                    outcome = pingAgain(savedHost, commitUnreachable = !isRecovering())
+                }
+                if (mayHaveMoved(outcome)) {
+                    outcome = findMovedHost() ?: outcome
+                }
+                if (hadNoAnswer(outcome) && isRecovering()) {
+                    outcome = keepTrying(savedHost, outcome)
                 }
 
-                // An answer without proof may come from another device that now has the PC's old address.
-                val mayHaveMoved = when (val status = outcome) {
-                    is ConnectionStatus.Unreachable -> status.reason == "Timeout"
-                    is ConnectionStatus.HostProblem -> status.kind == HostErrorKind.OTHER
-                    is ConnectionStatus.SessionExpired -> true
-                    else -> false
-                }
-                if (mayHaveMoved) {
-                    outcome = findMovedHost() ?: outcome
+                // Failures were held back while retrying. Anything newer than this check wins.
+                ensureActive()
+                _uiState.update { state ->
+                    if (state.status is ConnectionStatus.Checking && hadNoAnswer(outcome)) {
+                        state.copy(status = outcome)
+                    } else {
+                        state
+                    }
                 }
 
                 if (
@@ -851,6 +862,48 @@ class LanClipViewModel(
                 }
             }
         }
+    }
+
+    /** True while the app is open and unlocked and nothing has settled the connection yet. */
+    private fun isRecovering(): Boolean {
+        val state = _uiState.value
+        return mayAutoReconnect && state.status is ConnectionStatus.Checking && state.cameraMode != CameraMode.CAPTURE
+    }
+
+    private fun hadNoAnswer(status: ConnectionStatus): Boolean =
+        status is ConnectionStatus.Unreachable && status.reason in setOf("Timeout", "No active Wi-Fi")
+
+    /** An answer without proof may come from another device that now has the PC's old address. */
+    private fun mayHaveMoved(status: ConnectionStatus): Boolean = when (status) {
+        is ConnectionStatus.Unreachable -> status.reason == "Timeout"
+        is ConnectionStatus.HostProblem -> status.kind == HostErrorKind.OTHER
+        is ConnectionStatus.SessionExpired -> true
+        else -> false
+    }
+
+    /** Pings over a new connection, on whichever Wi-Fi network is there now. */
+    private suspend fun pingAgain(savedHost: String, commitUnreachable: Boolean): ConnectionStatus {
+        client.resetConnectionPool()
+        val wifi = wifiMonitor.syncCurrentNetwork()
+        activeRefreshNetworkHandle = wifi?.networkHandle
+        if (wifi != null) return pingHostWithSession(wifi, commitUnreachable)
+        val noWifi = ConnectionStatus.Unreachable(savedHost, "No active Wi-Fi")
+        if (commitUnreachable) _uiState.update { it.copy(status = noWifi) }
+        return noWifi
+    }
+
+    /** A few more attempts after an unlock, when Wi-Fi can be attached but not usable yet. */
+    private suspend fun keepTrying(savedHost: String, firstOutcome: ConnectionStatus): ConnectionStatus {
+        var outcome = firstOutcome
+        for (delayMs in RECOVERY_DELAYS_MS) {
+            delay(delayMs.milliseconds)
+            if (!isRecovering()) return outcome
+            outcome = pingAgain(savedHost, commitUnreachable = false)
+            if (!hadNoAnswer(outcome)) break
+        }
+        // The first search may have run before Wi-Fi was usable.
+        val shouldSearch = hadNoAnswer(outcome) || mayHaveMoved(outcome)
+        return if (shouldSearch) findMovedHost() ?: outcome else outcome
     }
 
     /** Searches for the PC at a new address. Returns its status, or null if it was not found. */
@@ -949,7 +1002,7 @@ class LanClipViewModel(
             is ConnectionStatus.Unreachable -> when (status.reason) {
                 "No active Wi-Fi" -> "Wi-Fi disconnected — check Wi-Fi connection"
                 "DISABLED" -> "Host disabled on PC"
-                else -> "PC disconnected — check Wi-Fi or scan QR"
+                else -> "PC disconnected — check Wi-Fi and reconnect"
             }
             is ConnectionStatus.HostProblem -> status.kind.message
             else -> "Pair and connect to your PC first"
@@ -1125,6 +1178,8 @@ class LanClipViewModel(
             // This may be another PC, so photos taken for the old one wait until the user says so.
             captureQueue.pause()
             syncQueueUiState()
+            // A check of the old pairing must not overwrite the status of this one.
+            refreshJob?.cancel()
             _uiState.update {
                 it.copy(
                     cameraMode = CameraMode.OFF,

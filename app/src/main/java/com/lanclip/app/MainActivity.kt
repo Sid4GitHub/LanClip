@@ -331,9 +331,9 @@ class MainActivity : ComponentActivity() {
 
     private fun triggerReconnect(forceReconnect: Boolean) {
         val now = SystemClock.elapsedRealtime()
-        if (now - lastReconnectTriggerMs < RECONNECT_DEDUPE_WINDOW_MS) {
+        // A lock since the last check cleared the status, so that check no longer counts.
+        if (!wasScreenOffOrLocked && now - lastReconnectTriggerMs < RECONNECT_DEDUPE_WINDOW_MS) {
             wasStopped = false
-            wasScreenOffOrLocked = false
             hasCompletedInitialResume = true
             return
         }

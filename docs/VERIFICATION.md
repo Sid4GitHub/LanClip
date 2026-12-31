@@ -43,7 +43,7 @@ Expected release binary: `windows-host\target\release\lanclip-host.exe` (subsyst
 Run from repository root:
 
 ```powershell
-.\gradlew.bat :app:testDebugUnitTest   # 113 JVM tests; 1 more runs only in the interop script
+.\gradlew.bat :app:testDebugUnitTest   # 121 JVM tests; 1 more runs only in the interop script
 .\gradlew.bat :app:assembleDebug
 .\gradlew.bat :app:assembleRelease      # R8-optimized signed APK (requires keystore.properties)
 ```
@@ -144,7 +144,7 @@ Replace `<LAN_IP>` and `<PORT>` (default `54821`) with the PC's address from `ip
 
 1. **Settings Guard & Disabled Mode:**
    - In Android **Settings**, try turning off both **Camera** and **Audio**; verify the last remaining toggle stays ON with a warning message.
-   - Switch Windows tray mode to **Disabled**; verify Android displays **Host Disabled on PC** and blocks **Capture** (both Camera and Audio-only) while **Scan Pairing QR** and Retry remain accessible.
+   - Switch Windows tray mode to **Disabled**; verify Android displays **Host Disabled on PC** and blocks **Capture** (both Camera and Audio-only) while **Reconnect** and the QR scan button remain accessible.
 2. **Camera-Only & Gallery Share:**
    - Camera ON, Audio OFF, Crop OFF: verify **Capture** sends immediately without the review screen.
    - Camera ON, Audio ON, Crop OFF: verify **Capture** (and Gallery Share) opens the **Review & Voice** layout.
@@ -182,10 +182,15 @@ Automated tests do not cover these:
 1. **QR scanning:** time a pairing scan on the phone, also with a dim or small screen.
 2. **End to end on v2:** pair, send, auto-paste and unpair.
 3. **Network recovery:** change the PC's IP, put it to sleep and wake it, and switch Wi-Fi. The phone should reconnect without a new QR code.
-4. **Large photos:** share 50 MP and 108 MP photos on a phone with little memory.
-5. **Clipboard privacy:** with **Allow Clipboard History** off, confirm nothing appears in `Win+V` or on a synced device.
-6. **Phone traffic:** capture traffic from a release build while scanning. Only LAN addresses should appear.
-7. **Tray:** use **Open Log Folder** and **Copy Diagnostics**, and start a second copy to see the "already running" notice.
+4. **Unlock:** with LanClip open and paired, on the phone:
+   - Lock for 10 s, 2 min and 15+ min, and unlock several times each. It connects without a tap.
+   - Turn Wi-Fi off while locked, unlock, then turn it on. It connects by itself.
+   - Quit the PC app and unlock. After the retries, **Reconnect** is the main button. Start the PC app and tap it: connected, without a QR code.
+   - Unpair on the PC and unlock. **Scan QR to Re-pair** appears.
+5. **Large photos:** share 50 MP and 108 MP photos on a phone with little memory.
+6. **Clipboard privacy:** with **Allow Clipboard History** off, confirm nothing appears in `Win+V` or on a synced device.
+7. **Phone traffic:** capture traffic from a release build while scanning. Only LAN addresses should appear.
+8. **Tray:** use **Open Log Folder** and **Copy Diagnostics**, and start a second copy to see the "already running" notice.
 
 ---
 

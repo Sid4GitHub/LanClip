@@ -2,6 +2,12 @@
 
 Both apps share one version number and must be updated together when the protocol changes.
 
+## Unreleased
+
+### Fixed
+
+- After an unlock, the phone could give up before Wi-Fi was ready and show **Scan Pairing QR** although it was still paired. It now keeps trying for a few seconds, and then offers **Reconnect** instead.
+
 ## 2.1.0
 
 No new pairing is needed. 2.0.0 and 2.1.0 work together, but the new features need both apps updated.
