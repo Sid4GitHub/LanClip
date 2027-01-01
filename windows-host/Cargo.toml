@@ -44,7 +44,7 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-
 
 # Windows system tray & Win32/WinRT integration
 tray-icon = "0.28"
-windows = { version = "0.58", features = [
+windows = { version = "0.101", features = [
     "Foundation",
     "Data_Xml_Dom",
     "UI_Notifications",
